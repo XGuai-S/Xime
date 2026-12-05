@@ -20,7 +20,7 @@
 //          → 逐级 MKCOL 创建后重试
 //   pull   GET 文件，If-None-Match（ETag 缓存，ximed 无此优化，插件增强保留），
 //          304 → 无变更；404 → 远端尚无文件；200 → 解析 Profile JSON
-//          带附件（has_data）时再 GET blob，字节取 resp.body（resp.text 会毁掉二进制）
+//          带附件（has_data）时经 host.http.download 落盘，句柄交宿主读取并释放
 //   兼容   远端若为旧版纯文本（无 JSON 结构），按纯文本 profile 处理
 //   认证   Authorization: Basic base64(user:pass)
 //
@@ -192,9 +192,18 @@ async function putBlob(profile: XimeClipboardProfile): Promise<boolean> {
   return false;
 }
 
-// 下载附件字节。**必须用 resp.body**：resp.text 会把二进制按 UTF-8 解码，
-// 图片字节会被替换字符破坏（且不可逆）。
-async function fetchBlob(profile: XimeClipboardProfile): Promise<Uint8Array | null> {
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+async function discardBlob(blobId: string): Promise<void> {
+  try {
+    await host.http.releaseBlob(blobId);
+  } catch (e) {
+    host.logError('pull: 附件句柄释放失败 ' + ((e as Error).message || ''));
+  }
+}
+
+// 附件经宿主落盘，避免普通 request 的 8MiB 内联限制和 JS 堆拷贝。
+async function fetchBlob(profile: XimeClipboardProfile): Promise<XimeHttpResponse | null> {
   const url = buildBlobUrl(
     host.config.get(KEY_DAV_URL) || '',
     host.config.get(KEY_REMOTE_PATH) || '',
@@ -204,28 +213,35 @@ async function fetchBlob(profile: XimeClipboardProfile): Promise<Uint8Array | nu
     host.logError('pull failed: 附件名非法或未配置服务器地址');
     return null;
   }
-  let resp: XimeHttpResponse;
+  let resp: XimeHttpResponse | null = null;
+  let retained = false;
   try {
-    resp = await host.http.request('GET', url, buildHeaders(), null);
+    resp = await host.http.download('GET', url, buildHeaders());
+    if (resp.status === 503) {
+      pullSkipCount = PULL_BACKOFF_SKIPS;
+      host.logError('pull failed: 附件下载 HTTP 503 服务器限流，跳过接下来 ' + PULL_BACKOFF_SKIPS + ' 次拉取');
+      return null;
+    }
+    if (resp.status < 200 || resp.status >= 300) {
+      host.logError('pull failed: GET blob ' + url + ' -> HTTP ' + resp.status);
+      return null;
+    }
+    if (typeof resp.blobId !== 'string' || resp.blobId.trim() === ''
+      || typeof resp.size !== 'number' || !Number.isInteger(resp.size)
+      || resp.size <= 0 || resp.size > MAX_ATTACHMENT_BYTES) {
+      host.logError('pull failed: 远端附件为空、超过 20MiB 或下载句柄无效');
+      return null;
+    }
+    retained = true;
+    return resp;
   } catch (e) {
     host.logError('pull failed: 附件下载请求失败 ' + ((e as Error).message || ''));
     return null;
+  } finally {
+    if (!retained && resp !== null && typeof resp.blobId === 'string' && resp.blobId !== '') {
+      await discardBlob(resp.blobId);
+    }
   }
-  if (resp.status === 503) {
-    pullSkipCount = PULL_BACKOFF_SKIPS;
-    host.logError('pull failed: 附件下载 HTTP 503 服务器限流，跳过接下来 ' + PULL_BACKOFF_SKIPS + ' 次拉取');
-    return null;
-  }
-  if (resp.status < 200 || resp.status >= 300) {
-    host.logError('pull failed: GET blob ' + url + ' -> HTTP ' + resp.status);
-    return null;
-  }
-  const body = resp.body;
-  if (body === null || body === undefined || body.length === 0) {
-    host.logError('pull failed: 远端附件为空');
-    return null;
-  }
-  return body;
 }
 
 const plugin = definePlugin({
@@ -407,62 +423,69 @@ const plugin = definePlugin({
         return null;
       }
       if (resp.status >= 200 && resp.status < 300) {
-        cacheEtag(resp);
-        const text = resp.text;
-        if (text === null || text === undefined || text === '') {
-          host.log('pull: 远端文件为空');
-          return null;
-        }
-        let decoded: unknown = null;
+        let pendingBlobId: string | null = null;
+        let transferred = false;
         try {
-          decoded = JSON.parse(text);
-        } catch (e) {
-          decoded = null;
-        }
-        if (decoded !== null && decoded !== undefined && typeof decoded === 'object'
-          && !Array.isArray(decoded)) {
-          const w = decoded as Record<string, unknown>;
-          const hasData = w.has_data === true;
-          const hasTextKey = w.text !== null && w.text !== undefined;
-          // 图片记录**没有 text 键**（只有 has_data）：必须一起判，
-          // 否则会掉进下面的纯文本兼容分支，把整段 JSON 当剪贴板文本写回本地。
-          if (hasData || hasTextKey) {
-            // 新版 JSON Profile（wire 为 snake_case，与 ximed Profile 同构）→ SDK profile（camelCase）
-            const profile: XimeClipboardProfile = {
-              type: w.type === undefined || w.type === null ? 'text' : String(w.type),
-              hash: w.hash === undefined || w.hash === null ? '' : String(w.hash),
-              text: w.text === undefined || w.text === null ? '' : String(w.text),
-              hasData: hasData,
-              dataName: w.data_name === undefined || w.data_name === null ? null : String(w.data_name),
-              size: typeof w.size === 'number' ? w.size : 0,
-              source: w.source === undefined || w.source === null ? null : String(w.source),
-            };
-            if (hasData) {
-              const blob = await fetchBlob(profile);
-              if (blob === null) {
-                // 附件还没传上来（push 先 blob 后 json 的中间态）或下载失败：
-                // 清掉 ETag，下一轮重新拉 JSON 再试；否则 304 会让这次失败变成永久跳过
-                host.config.remove(KEY_LAST_ETAG);
-                return null;
-              }
-              profile.data = blob;
-              host.log('pull ok: 附件 ' + (profile.dataName || '') + ' (' + blob.length + ' bytes)');
-            }
-            return profile;
+          const text = resp.text;
+          if (text === null || text === undefined || text === '') {
+            host.log('pull: 远端文件为空');
+            return null;
           }
+          let decoded: unknown = null;
+          try {
+            decoded = JSON.parse(text);
+          } catch (e) {
+            decoded = null;
+          }
+          if (decoded !== null && decoded !== undefined && typeof decoded === 'object'
+            && !Array.isArray(decoded)) {
+            const w = decoded as Record<string, unknown>;
+            const hasData = w.has_data === true;
+            const hasTextKey = w.text !== null && w.text !== undefined;
+            // 图片记录没有 text 键，必须同时判断 has_data。
+            if (hasData || hasTextKey) {
+              const profile: XimeClipboardProfile = {
+                type: w.type === undefined || w.type === null ? 'text' : String(w.type),
+                hash: w.hash === undefined || w.hash === null ? '' : String(w.hash),
+                text: w.text === undefined || w.text === null ? '' : String(w.text),
+                hasData: hasData,
+                dataName: w.data_name === undefined || w.data_name === null ? null : String(w.data_name),
+                size: typeof w.size === 'number' ? w.size : 0,
+                source: w.source === undefined || w.source === null ? null : String(w.source),
+              };
+              if (hasData) {
+                const blob = await fetchBlob(profile);
+                if (blob === null) return null;
+                pendingBlobId = blob.blobId!;
+                profile.dataBlobId = pendingBlobId;
+                profile.size = blob.size!;
+                host.log('pull ok: 附件 ' + (profile.dataName || '') + ' (' + profile.size + ' bytes)');
+              }
+              cacheEtag(resp);
+              transferred = true;
+              return profile;
+            }
+          }
+          // 兼容旧版纯文本文件，hash 留空让宿主计算。
+          host.log('pull: 远端非 JSON，按纯文本兼容处理');
+          const plain: XimeClipboardProfile = {
+            type: 'text',
+            hash: '',
+            text,
+            hasData: false,
+            dataName: null,
+            size: new TextEncoder().encode(text).length,
+            source: null,
+          };
+          cacheEtag(resp);
+          transferred = true;
+          return plain;
+        } catch (e) {
+          host.logError('pull failed: 解析远端元数据异常 ' + ((e as Error).message || ''));
+          return null;
+        } finally {
+          if (!transferred && pendingBlobId !== null) await discardBlob(pendingBlobId);
         }
-        // 兼容旧版纯文本文件：按纯文本构造 profile，hash 留空让宿主计算
-        host.log('pull: 远端非 JSON，按纯文本兼容处理');
-        const plain: XimeClipboardProfile = {
-          type: 'text',
-          hash: '',
-          text,
-          hasData: false,
-          dataName: null,
-          size: new TextEncoder().encode(text).length,
-          source: null,
-        };
-        return plain;
       }
       if (resp.status === 503) {
         // 服务器限流：同步轮询（pull/push）已把请求额度用尽，此处不再立即重试
@@ -472,6 +495,10 @@ const plugin = definePlugin({
       }
       host.logError('pull failed: GET ' + url + ' -> HTTP ' + resp.status);
       return null;
+    },
+
+    onPullError(): void {
+      host.config.remove(KEY_LAST_ETAG);
     },
 
     // 校验配置可用性（连接测试）；返回错误消息，null 表示成功

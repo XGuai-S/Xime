@@ -54,6 +54,25 @@ class JsS3ClipboardSyncPluginTest {
         val requestBodyBytes = mutableListOf<ByteArray?>()
         val responseQueue = ArrayDeque<HttpResponse>()
         var lastErrorMsg: String? = null
+        lateinit var blobs: ClipboardBlobTestStore
+        val downloads = mutableListOf<String>()
+        var reportedDownloadSize: Long? = null
+
+        override fun download(
+            method: String, url: String, headers: Map<String, String>, timeoutMillis: Int?
+        ): HttpResponse? {
+            downloads += url
+            val response = request(method, url, headers, null, timeoutMillis) ?: return null
+            if (response.status !in 200..299) return response
+            val id = blobs.put("com.kingzcheung.xime.plugin.s3_clipboard_sync", response.body)
+            return response.copy(body = ByteArray(0), blobId = id,
+                size = reportedDownloadSize ?: response.body.size.toLong())
+        }
+
+        override fun releaseBlob(blobId: String): Boolean {
+            if (blobs.resolve("com.kingzcheung.xime.plugin.s3_clipboard_sync", blobId) != null) blobs.release(blobId)
+            return true
+        }
 
         override fun request(
             method: String,
@@ -128,6 +147,7 @@ class JsS3ClipboardSyncPluginTest {
     }
 
     private fun newAdapter(store: PluginConfigStore, http: MockHttpHostApi): JsClipboardSyncPluginAdapter {
+        http.blobs = ClipboardBlobTestStore(tmp.newFolder())
         val dir = tmp.newFolder()
         pluginSourceFile().copyTo(File(dir, "main.js"))
         val runtime = JsScriptRuntime(
@@ -146,7 +166,7 @@ class JsS3ClipboardSyncPluginTest {
             path = File(dir, "main.js").absolutePath, type = "clipboard_sync"
         )
         return JsClipboardSyncPluginAdapter(
-            runtime, PluginContext(application = Application(), pluginInfo = info, configStore = store)
+            runtime, PluginContext(application = Application(), pluginInfo = info, configStore = store), http.blobs
         )
     }
 
@@ -269,6 +289,72 @@ class JsS3ClipboardSyncPluginTest {
     // ============================================================
 
     private fun imageBytes() = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 1, 2, 3, 4)
+
+    private fun enqueueImage(http: MockHttpHostApi, bytes: ByteArray) {
+        val metadata = """{"type":"image","hash":"","has_data":true,"data_name":"legacy.png","size":1}"""
+        http.responseQueue.addLast(HttpResponse(200, mapOf("ETag" to "new-image"), metadata.toByteArray()))
+        http.responseQueue.addLast(HttpResponse(200, body = bytes))
+    }
+
+    private fun assertLargeDownload(size: Int) {
+        val config = InMemoryConfigStore().apply { s3Config(this, "large-image") }
+        val http = MockHttpHostApi()
+        val bytes = ByteArray(size) { (it % 251).toByte() }
+        enqueueImage(http, bytes)
+        val adapter = newAdapter(config, http)
+        try {
+            val result = runBlocking { adapter.pull() }!!
+            assertTrue(result.data!!.contentEquals(bytes))
+            assertEquals(size.toLong(), result.size)
+            assertEquals(ClipboardProfile.sha256Hex(bytes), result.hash)
+            assertEquals("legacy.png", result.dataName)
+            assertEquals(listOf("https://acc123.r2.cloudflarestorage.com/large-image/xime/blobs/legacy.png"), http.downloads)
+            assertEquals(1, http.blobs.releaseCalls.size)
+            assertEquals(0, http.blobs.releaseAllCalls)
+            assertEquals("new-image", config.get("lastEtag"))
+            val headers = http.requests[1].third
+            assertEquals("20260930T120000Z", headers["x-amz-date"])
+            assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", headers["x-amz-content-sha256"])
+            assertTrue(headers["Authorization"]!!.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"))
+        } finally { adapter.onUnload() }
+    }
+
+    @Test fun `9MiB attachment traverses real bundle and adapter`() = assertLargeDownload(9 * 1024 * 1024)
+    @Test fun `20MiB attachment traverses real bundle and adapter`() = assertLargeDownload(20 * 1024 * 1024)
+
+    @Test fun `empty or over 20MiB download releases and preserves etag for next pull`() {
+        for (size in listOf(0, 20 * 1024 * 1024 + 1)) {
+            val config = InMemoryConfigStore().apply { s3Config(this, "invalid-image"); set("lastEtag", "old-image") }
+            val http = MockHttpHostApi()
+            enqueueImage(http, ByteArray(size))
+            enqueueImage(http, imageBytes())
+            val adapter = newAdapter(config, http)
+            try {
+                assertNull(runBlocking { adapter.pull() })
+                assertEquals("old-image", config.get("lastEtag"))
+                assertEquals(1, http.blobs.releaseCalls.size)
+                assertNotNull(runBlocking { adapter.pull() })
+                assertEquals("old-image", http.requests[2].third["If-None-Match"])
+                assertEquals(2, http.blobs.releaseCalls.size)
+            } finally { adapter.onUnload() }
+        }
+    }
+
+    @Test fun `adapter rejects underestimated file and onPullError allows next pull`() {
+        val config = InMemoryConfigStore().apply { s3Config(this, "underestimated-image") }
+        val http = MockHttpHostApi().apply { reportedDownloadSize = 1 }
+        enqueueImage(http, ByteArray(20 * 1024 * 1024 + 1))
+        enqueueImage(http, imageBytes())
+        val adapter = newAdapter(config, http)
+        try {
+            assertNull(runBlocking { adapter.pull() })
+            assertNull("adapter 拒绝后必须失效新 ETag", config.get("lastEtag"))
+            assertEquals(1, http.blobs.releaseCalls.size)
+            assertNotNull(runBlocking { adapter.pull() })
+            assertNull(http.requests[2].third["If-None-Match"])
+            assertEquals(2, http.blobs.releaseCalls.size)
+        } finally { adapter.onUnload() }
+    }
 
     @Test
     fun `push image uploads raw blob before metadata`() {

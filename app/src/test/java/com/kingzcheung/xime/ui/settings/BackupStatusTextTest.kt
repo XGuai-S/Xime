@@ -1,6 +1,7 @@
 package com.kingzcheung.xime.ui.settings
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Calendar
 
@@ -43,6 +44,30 @@ class BackupStatusTextTest {
         // 注意：前一天会命中"昨天"，这里取更早的日子
         assertEquals("10-05 22:31", formatRelativeTime(at(2026, 10, 5, 22, 31), now))
         assertEquals("01-01 08:00", formatRelativeTime(at(2026, 1, 1, 8, 0), now))
+    }
+
+    @Test
+    fun `disabled schemas are removed from the effective backup selection`() {
+        assertEquals(
+            setOf("enabled"),
+            normalizeBackupSchemaSelection(setOf("enabled", "disabled", "removed"), listOf("enabled", "other")),
+        )
+        assertEquals(emptySet<String>(), normalizeBackupSchemaSelection(setOf("disabled"), listOf("enabled")))
+    }
+
+    @Test
+    fun `backup settings reload after restore and discard inactive schema ids`() {
+        val source = com.kingzcheung.xime.RepoFiles.file(
+            "app/src/main/java/com/kingzcheung/xime/ui/settings/BackupSettingsScreen.kt",
+        ).readText().replace("\r\n", "\n")
+        val remoteRestore = source.substringAfter("fun runRestore(")
+            .substringBefore("fun runDeleteRemote(")
+        assertTrue(remoteRestore.indexOf("BackupManager.restore(") < remoteRestore.indexOf("refreshBackupSettings()"))
+
+        val localRestore = source.substringAfter("BackupManager.importLocal(context, uri)")
+            .substringBefore("snackbar.showSnackbar(")
+        assertTrue("本地恢复后要刷新页面偏好", "refreshBackupSettings()" in localRestore)
+        assertTrue("返回页面时也要重载持久设置", "Lifecycle.Event.ON_RESUME" in source && "refreshBackupSettings()" in source)
     }
 
     @Test

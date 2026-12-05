@@ -46,7 +46,10 @@ object SchemaLayout {
     )
 
     /** 完全跳过、不碰的顶层目录名。 */
-    private val SKIP_DIRS = setOf("build", "schemes", "sync", "opencc", "lua", "fonts", "themes")
+    private val SKIP_DIRS = setOf(
+        "build", "schemes", "sync", "opencc", "lua", "fonts", "themes",
+        "schemes.tmp", "schemes.old",
+    )
 
     data class MirrorStats(
         val linked: Int = 0,
@@ -540,6 +543,15 @@ object SchemaLayout {
         }.recoverCatching { e ->
             // 跨文件系统 / 不支持硬链接时才复制。记一条日志，否则出问题时无从判断
             // 到底是"走了复制"还是"链接成功"（真机上曾出现两份独立副本却查不到原因）。
+            // 优化（启动提速）：若旧目标内容与新源**逐字节相同**，说明只是「副本 vs 硬链接」的
+            // 差异——在这类「SELinux 禁 link」的设备上，此处若仍 Files.copy 会对全部方案词典
+            // 做一次全量复制（真机实测开机 14s 迟滞的主因之一）。内容已一致就无需重拷：
+            // 把刚才改名的旧副本改回来即可（rename 仅是元数据操作，几乎零成本）。
+            if (hadOld && backup.isFile && sameContent(backup, src)) {
+                runCatching { backup.renameTo(target) }
+                FileLogger.d(TAG, "内容已一致且硬链接不可用，保留现有副本免重拷：${src.name}")
+                return@recoverCatching false
+            }
             FileLogger.w(
                 TAG,
                 "硬链接失败，回退复制：${src.name} -> ${target.path}（${e.javaClass.simpleName}: ${e.message}）",

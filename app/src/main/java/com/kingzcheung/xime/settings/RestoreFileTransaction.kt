@@ -68,17 +68,36 @@ internal class RestoreFileTransaction(
 
     fun commit(plan: List<String>): Boolean = attempt {
         checkArtifactRoots()
-        if (journal.exists() || hasMaterial(rollback)) return@attempt false
+        if (journal.exists() || hasMaterial(rollback)) {
+            logCommitReject("存在未清理的日志或回滚材料")
+            return@attempt false
+        }
         val targets = HashSet<String>()
         plan.forEach { relative ->
             val source = checkedPath(staging, relative)
             val destination = checkedPath(filesDir, relative)
             checkedPath(rollback, relative)
-            if (!source.isFile || !targets.add(destination.canonicalPath)) return@attempt false
-            if (destination.exists() && !destination.isFile) return@attempt false
+            if (!source.isFile) {
+                logCommitReject("暂存文件缺失: $relative")
+                return@attempt false
+            }
+            // 重复目标必须在这里失败（安全语义：同一目标出现两次意味着备份包
+            // 存在歧义条目，不能猜测该写哪一份）。调用方 BackupManager 已对
+            // plan 去重，正常情况下不会走到这里。
+            if (!targets.add(destination.canonicalPath)) {
+                logCommitReject("重复目标路径: $relative")
+                return@attempt false
+            }
+            if (destination.exists() && !destination.isFile) {
+                logCommitReject("目标已存在且不是文件（可能是目录）: $relative")
+                return@attempt false
+            }
         }
         if (plan.isEmpty()) return@attempt true
-        if (!rollback.isDirectory && !rollback.mkdirs()) return@attempt false
+        if (!rollback.isDirectory && !rollback.mkdirs()) {
+            logCommitReject("回滚目录不可用")
+            return@attempt false
+        }
         var writer: RestoreJournalWriter? = null
         var failure: Exception? = null
         var journalFailure = false
@@ -321,5 +340,26 @@ internal class RestoreFileTransaction(
         return children.any { hasMaterial(it) }
     }
 
-    private inline fun attempt(action: () -> Boolean): Boolean = try { action() } catch (_: Exception) { false }
+    /** commit 被拒绝的具体原因：上层只报「事务未完成」，必须在这里留下判据。 */
+    private fun logCommitReject(reason: String) {
+        com.kingzcheung.xime.util.FileLogger.w("RestoreFileTransaction", "恢复提交被拒绝: $reason")
+    }
+
+    /**
+     * 事务动作的异常兜底：失败返回 false，但**必须记日志**。
+     *
+     * 原实现 `catch (_: Exception) { false }` 把路径越界、符号链接、目录不可用、
+     * IO 失败等真实原因全部吞掉，用户只能看到上层的「事务未完成」，
+     * 无法判断是备份包问题还是设备问题。
+     */
+    private inline fun attempt(action: () -> Boolean): Boolean = try {
+        action()
+    } catch (e: Exception) {
+        com.kingzcheung.xime.util.FileLogger.e(
+            "RestoreFileTransaction",
+            "恢复事务动作失败: ${e.javaClass.simpleName}: ${e.message}",
+            e,
+        )
+        false
+    }
 }

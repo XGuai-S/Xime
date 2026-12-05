@@ -214,6 +214,10 @@ class AsrInferenceService : Service() {
      */
     private fun createAsrHandle(modelDir: String): Long {
         return try {
+            if (!AsrNative.available) {
+                Log.e(TAG, "libasr_jni 不可用，无法创建识别句柄: ${AsrNative.loadError}")
+                return 0L
+            }
             val incoming = File(modelDir)
             val dir = com.kingzcheung.xime.model.ModelStorage.getModelDir(this, incoming.name)
             require(incoming.canonicalFile == dir) { "ASR模型目录不安全" }

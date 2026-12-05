@@ -54,6 +54,12 @@ object IncrementalBackup {
 
     private const val MANIFEST_VERSION = 1
 
+    /** 远端清单大小上限：超出视为异常包，回退整包恢复而不是整段读入。 */
+    private const val MAX_MANIFEST_BYTES = 4L * 1024 * 1024
+
+    /** 远端清单条目数上限，与整包 MAX_ENTRY_COUNT 同量级，防解析期内存/CPU 膨胀。 */
+    private const val MAX_MANIFEST_ENTRIES = 20_000
+
     /** diff 结果：需要上传的路径 → 本地哈希。 */
     data class UploadPlan(
         val toUpload: List<Pair<String, String>>,
@@ -119,7 +125,11 @@ object IncrementalBackup {
             if (tab <= 0) continue
             val hash = line.substring(0, tab).trim()
             val path = line.substring(tab + 1).trim()
-            if (path.isNotEmpty() && hash.isNotEmpty()) out[path] = hash
+            if (path.isNotEmpty() && hash.isNotEmpty()) {
+                out[path] = hash
+                // 清单来自远端：条目数超限视为异常，返回 null 让调用方回退整包。
+                if (out.size > MAX_MANIFEST_ENTRIES) return null
+            }
         }
         return out
     }
@@ -205,13 +215,18 @@ object IncrementalBackup {
                 file.delete()   // 传完即删，staging 峰值 = 单个条目
             }
 
-            // 清单最后传：中途失败时远端清单仍是旧的，下次会补齐缺失文件
-            pushManifest(context, plugin, localHashes, staging)
+            // 清单是文件级恢复的权威索引：未成功更新时不能把本轮算作完整增量备份。
+            // BackupManager 会在收到失败后回退上传完整归档。
+            if (!pushManifest(context, plugin, localHashes, staging)) {
+                return@withContext Result.failure(java.io.IOException("增量备份清单上传失败"))
+            }
 
+            val skippedCount = localHashes.size - uploaded
+            BackupRunLog.incrementalResult(runId, uploaded, skippedCount)
             Result.success(
                 BackupOutcome(
                     uploaded = uploaded,
-                    skipped = localHashes.size - uploaded,
+                    skipped = skippedCount,
                     bytes = bytesUploaded,
                 )
             )
@@ -231,20 +246,33 @@ object IncrementalBackup {
         plugin: BackupPlugin,
         hashes: Map<String, String>,
         staging: File,
-    ) {
+    ): Boolean {
         val text = renderManifest(files = hashes)
         val file = File(staging, "manifest.tmp").apply { writeText(text) }
-        val hash = sha256Hex(text.toByteArray(Charsets.UTF_8))
-        val r = plugin.pushFile(MANIFEST_NAME, file, hash)
-        if (!r.ok) FileLogger.w(TAG, "清单上传失败（下次会重传）: ${r.message.orEmpty()}")
-        file.delete()
+        try {
+            val hash = sha256Hex(text.toByteArray(Charsets.UTF_8))
+            val r = plugin.pushFile(MANIFEST_NAME, file, hash)
+            if (!r.ok) {
+                FileLogger.w(TAG, "清单上传失败，增量备份未完成（下次会重传）：${r.message.orEmpty()}")
+                return false
+            }
+            return true
+        } finally {
+            file.delete()
+        }
     }
 
     /** 读远端清单（插件把清单也当普通文件存）。取不到返回 null。 */
     private suspend fun fetchRemoteManifest(context: Context, plugin: BackupPlugin): Map<String, String>? {
         val download = plugin.pullFile(MANIFEST_NAME) ?: return null
         return try {
-            val text = download.file.readText()
+            // 清单是远端不可信输入：先卡文件长度再读，避免超大清单整段进内存。
+            val file = download.file
+            if (file.length() > MAX_MANIFEST_BYTES) {
+                FileLogger.w(TAG, "远端增量清单过大，回退整包: ${file.length()} bytes")
+                return null
+            }
+            val text = file.readText()
             parseManifest(text)
         } catch (e: Exception) {
             null

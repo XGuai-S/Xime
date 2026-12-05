@@ -162,16 +162,20 @@ class WsHostApiImpl(
 
     private val wsListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            state = STATE_OPEN
-            listener?.onOpen()
+            val target = synchronized(this@WsHostApiImpl) {
+                if (this@WsHostApiImpl.webSocket !== webSocket) return
+                state = STATE_OPEN
+                listener
+            }
+            target?.onOpen()
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            listener?.onMessage(text)
+            listenerFor(webSocket)?.onMessage(text)
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
-            listener?.onBinary(bytes.toByteArray())
+            listenerFor(webSocket)?.onBinary(bytes.toByteArray())
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -189,14 +193,16 @@ class WsHostApiImpl(
                 t,
                 category = com.kingzcheung.xime.plugin.core.security.ErrorCategory.STREAM_ERROR
             )
-            if (!markClosed(webSocket)) return
-            listener?.onError(serverMsg.ifEmpty { t.message ?: "连接失败" })
+            markClosed(webSocket)?.onError(serverMsg.ifEmpty { t.message ?: "连接失败" })
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            if (!markClosed(webSocket)) return
-            listener?.onClose()
+            markClosed(webSocket)?.onClose()
         }
+    }
+
+    private fun listenerFor(socket: WebSocket): WsHostListener? = synchronized(this) {
+        if (webSocket === socket) listener else null
     }
 
     /**
@@ -205,15 +211,15 @@ class WsHostApiImpl(
      * 必须置空：否则下一次 [connect] 会命中"Already connected, reusing"而返回一个**死连接**——
      * 不再有 onOpen，插件的状态机永远停在未就绪（音频只能进 prebuffer）。
      *
-     * @return 事件是否属于当前连接；false = 已被替换的旧连接的迟到回调（[close] 主动关闭后
-     *         OkHttp 仍会回调），此时不得清掉新连接、也不得通知新会话的监听器。
+     * @return 终止连接自己的监听器；旧连接的迟到回调返回 null。
+     *         必须在锁内捕获，解锁后的重连可能已替换共享 listener。
      */
-    private fun markClosed(socket: WebSocket): Boolean {
-        synchronized(this) {
-            if (webSocket !== socket) return false
-            webSocket = null
-            state = STATE_CLOSED
-        }
-        return true
+    private fun markClosed(socket: WebSocket): WsHostListener? = synchronized(this) {
+        if (webSocket !== socket) return null
+        val target = listener
+        webSocket = null
+        state = STATE_CLOSED
+        listener = null
+        target
     }
 }

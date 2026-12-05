@@ -84,15 +84,31 @@ class CalculatorEngine {
     }
 
     fun handleDelete(): Boolean {
-        if (rightOperand.isNotEmpty()) {
-            rightOperand = rightOperand.dropLast(1)
-        } else if (operator_.isNotEmpty()) {
-            operator_ = ""
-        } else if (leftOperand.isNotEmpty()) {
-            leftOperand = leftOperand.dropLast(1)
-        }
         rawInput = rawInput.dropLast(1)
+        // 链式运算回删后，末尾运算符被删掉但 rawInput 仍是合法算式（如 2+3*4 → 2+3）。
+        // 必须依据 rawInput 重建末尾的操作数/运算符，否则 isActive() 误判失活、候选消失。
+        rebuildStateFromExpression()
         return isActive()
+    }
+
+    /**
+     * 从完整表达式重建 leftOperand / operator_ / rightOperand。
+     * 引擎用 rawInput 做实际求值（[computeResult]），三操作数状态仅用于 isActive 与
+     * 决定后续数字输入落到哪一侧，故重建只需定位最后一个运算符并切分两侧子串。
+     * 末尾以运算符结尾时右操作数留空、等待继续输入，与 [handleOperator] 语义一致。
+     */
+    private fun rebuildStateFromExpression() {
+        val expression = rawInput
+        val lastOpIndex = expression.indexOfLast { it in "+-*/^" }
+        if (lastOpIndex < 0) {
+            leftOperand = expression
+            operator_ = ""
+            rightOperand = ""
+            return
+        }
+        leftOperand = expression.substring(0, lastOpIndex)
+        operator_ = expression.substring(lastOpIndex, lastOpIndex + 1)
+        rightOperand = expression.substring(lastOpIndex + 1)
     }
 
     /**

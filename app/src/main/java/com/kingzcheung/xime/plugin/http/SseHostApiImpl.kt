@@ -119,11 +119,12 @@ class SseHostApiImpl(
         }
     }
 
-    private fun releaseSessionById(id: Int): Session? {
-        val session = sessions.remove(id) ?: return null
-        val held = session.totalText.length.toLong()
-        if (held > 0L) totalCharsAcrossSessions.addAndGet(-held)
-        return session
+    private fun releaseSessionById(id: Int) {
+        val session = sessions[id] ?: return
+        synchronized(session) {
+            session.closed = true
+            releaseSession(session)
+        }
     }
 
     private class Session(val id: Int) {
@@ -193,8 +194,8 @@ class SseHostApiImpl(
             Log.d(TAG, "[$pluginId] SSE 会话 $id 建立: ${sanitizeUrl(url)} bodyLen=${body?.size ?: 0}")
             val session = Session(id)
             val esListener = object : EventSourceListener() {
-                override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                    if (session.closed) return
+                override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) = synchronized(session) {
+                    if (session.closed) return@synchronized
                     // totalText 会攒下**整条流**（只在 onClosed 时一次性交给插件）：
                     // 一个永不结束的流就能把常驻输入法进程的堆吃满（JS 堆的 96MB 管不到宿主侧）。
                     // 两道闸：单会话 8M + 全部会话合计 16M（8 个会话各跑满就是 64M 字符）。
@@ -223,22 +224,17 @@ class SseHostApiImpl(
                 }
 
                 override fun onClosed(eventSource: EventSource) {
-                    if (session.closed) {
-                        // 主动 close 后的收尾回调：幂等清理（可能已被 close 移除）
+                    synchronized(session) {
+                        if (session.closed) return
+                        session.closed = true
                         releaseSession(session)
-                        return
+                        listener.onDone(session.totalText.toString())
+                        Log.d(TAG, "[$pluginId] SSE 会话 ${session.id} 正常结束")
                     }
-                    listener.onDone(session.totalText.toString())
-                    releaseSession(session)
-                    Log.d(TAG, "[$pluginId] SSE 会话 ${session.id} 正常结束")
                 }
 
                 override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                    if (session.closed) {
-                        // 主动 close：静默终止，不再回调
-                        releaseSession(session)
-                        return
-                    }
+                    if (session.closed) return
                     val message = if (response != null && !response.isSuccessful) {
                         // 有界读取（2KB）+ 单行安全摘要：旧实现 body.string() 会把整个错误页
                         // 读进堆再 take(300)，网关/恶意服务端返回大错误页即可让常驻进程 OOM。
@@ -246,17 +242,22 @@ class SseHostApiImpl(
                     } else {
                         t?.message ?: "连接失败"
                     }
-                    lastErrorMsg = message
-                    Log.e(TAG, "[$pluginId] SSE 会话 ${session.id} 失败: $message", t)
-                    PluginErrorLog.logError(
-                        pluginId,
-                        "SSE 会话失败",
-                        message,
-                        t,
-                        category = com.kingzcheung.xime.plugin.core.security.ErrorCategory.STREAM_ERROR
-                    )
-                    listener.onError(message)
-                    releaseSession(session)
+                    synchronized(session) {
+                        // 错误正文读取期间可能已被主动关闭，不得再交付旧错误。
+                        if (session.closed) return
+                        session.closed = true
+                        releaseSession(session)
+                        lastErrorMsg = message
+                        Log.e(TAG, "[$pluginId] SSE 会话 ${session.id} 失败: $message", t)
+                        PluginErrorLog.logError(
+                            pluginId,
+                            "SSE 会话失败",
+                            message,
+                            t,
+                            category = com.kingzcheung.xime.plugin.core.security.ErrorCategory.STREAM_ERROR
+                        )
+                        listener.onError(message)
+                    }
                 }
             }
 
@@ -274,7 +275,11 @@ class SseHostApiImpl(
             runCatching { listener.onSessionAllocated(id) }
             try {
                 val factory = eventSourceFactory(effectiveClient)
-                session.eventSource = factory.newEventSource(request, esListener)
+                val source = factory.newEventSource(request, esListener)
+                synchronized(session) {
+                    session.eventSource = source
+                    if (session.closed) source.cancel()
+                }
             } catch (e: Exception) {
                 // 建连在同步路径抛出：撤掉已登记的会话（否则名额永久泄漏）
                 releaseSessionById(id)
@@ -291,11 +296,15 @@ class SseHostApiImpl(
     }
 
     override fun close(sessionId: Int) {
-        val session = releaseSessionById(sessionId) ?: return
-        session.closed = true
-        // 建连前 close（终态已先行处理）时 eventSource 为 null，仅登记项需要清理。
-        session.eventSource?.cancel()
-        Log.d(TAG, "[$pluginId] SSE 会话 $sessionId 已主动关闭")
+        val session = sessions[sessionId] ?: return
+        synchronized(session) {
+            if (session.closed) return
+            session.closed = true
+            releaseSession(session)
+            // 建连尚未返回时由 connect 在拿到 source 后补取消。
+            session.eventSource?.cancel()
+            Log.d(TAG, "[$pluginId] SSE 会话 $sessionId 已主动关闭")
+        }
     }
 
     override fun lastError(): String? = lastErrorMsg

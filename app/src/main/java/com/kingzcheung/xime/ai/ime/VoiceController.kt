@@ -15,7 +15,9 @@ import com.kingzcheung.xime.ai.jev.InputConnectionDraftTarget
 import com.kingzcheung.xime.ai.jev.JevDomainProfile
 import com.kingzcheung.xime.ai.jev.JevDraftSession
 import com.kingzcheung.xime.ai.network.AiPipelineEngine
+import com.kingzcheung.xime.ai.network.AiRequestCancellation
 import com.kingzcheung.xime.ai.network.PipelineStage
+import com.kingzcheung.xime.ai.network.RequestCancelledException
 import com.kingzcheung.xime.ai.network.asr.StreamingAsrSession
 import com.kingzcheung.xime.util.FileLogger
 import kotlinx.coroutines.CancellationException
@@ -60,6 +62,29 @@ class VoiceController(
 ) {
 
     private var activePipelineJob: Job? = null
+    private var activePipelineRequestCancellation: AiRequestCancellation? = null
+
+    private fun cancelActivePipelineJob() {
+        activePipelineRequestCancellation?.cancel()
+        activePipelineRequestCancellation = null
+        activePipelineJob?.cancel()
+        activePipelineJob = null
+    }
+
+    private suspend fun <T> withActivePipelineRequestCancellation(
+        block: suspend (AiRequestCancellation) -> T
+    ): T {
+        val requestCancellation = AiRequestCancellation()
+        activePipelineRequestCancellation = requestCancellation
+        return try {
+            block(requestCancellation)
+        } finally {
+            if (activePipelineRequestCancellation === requestCancellation) {
+                activePipelineRequestCancellation = null
+            }
+        }
+    }
+
     private var chatScreenshotJob: Job? = null
     private var jevInferenceJob: Job? = null
     private val jevDraftSession = JevDraftSession()
@@ -435,7 +460,8 @@ class VoiceController(
         overrideBottomLine: String? = null,
         wavFile: File? = null,
         pretranscribedSpeech: String? = null,
-        skipViewportRecapture: Boolean = false
+        skipViewportRecapture: Boolean = false,
+        requestCancellation: AiRequestCancellation? = null,
     ) {
         val result: Result<Pair<com.kingzcheung.xime.ai.jev.JevCopilotResult, String>> = try {
             val settingsSnap = host.repository.settings.value
@@ -577,7 +603,8 @@ class VoiceController(
                             )
                         }
                     }
-                }
+                },
+                requestCancellation = requestCancellation,
             )
         } catch (e: CancellationException) {
             host.stateFlow.update { it.copy(isJevLoading = false, isJevThinking = false) }
@@ -626,7 +653,7 @@ class VoiceController(
                 }
             },
             onFailure = { err ->
-                if (err is CancellationException) return
+                if (err is CancellationException || err is RequestCancelledException) return
                 val friendlyError = formatJevUserFacingError(err)
                 host.performHaptic(strong = true)
                 host.stateFlow.update { curr ->
@@ -1315,7 +1342,7 @@ class VoiceController(
         abortActiveStreamingSession()
         activeComposer?.cancelSession(rollbackWrittenText = true)
         activeComposer = null
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
         activePipelineJob = null
         val audioRecorder = runCatching { recorder }.getOrNull()
         if (audioRecorder != null) {
@@ -1341,7 +1368,7 @@ class VoiceController(
         abortActiveStreamingSession()
         activeComposer?.cancelSession(rollbackWrittenText = true)
         activeComposer = null
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
         activePipelineJob = null
         val audioRecorder = runCatching { recorder }.getOrNull()
         if (audioRecorder != null) {
@@ -1373,7 +1400,7 @@ class VoiceController(
         handsFreeSilenceJob = null
 
         val audioRecorder = recorder
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
         activePipelineJob = host.scope.launch {
             val stopResult = audioRecorder.stopRecording()
             stopResult.fold(
@@ -1456,7 +1483,7 @@ class VoiceController(
                     liveSession?.cancel()
                     activeComposer?.cancelSession(rollbackWrittenText = true)
                     activeComposer = null
-                    if (err is CancellationException) return@launch
+                    if (err is CancellationException || err is RequestCancelledException) return@launch
                     val errorPhase = ImeLogic.classifyErrorFlags(
                         errorMessage = err.message ?: "录音时间过短，请重试",
                         hasCachedAudio = host.hasRetryWavFile(),
@@ -1533,7 +1560,10 @@ class VoiceController(
                 val pcm = readWavPcm(wavFile) ?: return@withContext null
                 if (pcm.isEmpty()) return@withContext null
                 val client = com.kingzcheung.xime.service.AsrInferenceClient(ctx)
-                if (!client.ensureBound()) return@withContext null
+                if (!client.ensureBound()) {
+                    FileLogger.w(TAG, "本地识别：绑定 :asr 服务失败")
+                    return@withContext null
+                }
                 try {
                     val cb = object : com.kingzcheung.xime.service.AsrInferenceClient.AsrCallback {
                         override fun onPartialResult(text: String) {}
@@ -1553,7 +1583,11 @@ class VoiceController(
                 } finally {
                     runCatching { client.unbind() }
                 }
-            } catch (_: Throwable) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                // 静默吞掉会让"本地识别不可用"完全无迹可查。
+                FileLogger.w(TAG, "本地语音识别失败", t)
                 null
             }
         }
@@ -1615,11 +1649,16 @@ class VoiceController(
                     selectedJevStrategyIndex = -1
                 )
             }
-            executeJevCopilotInferenceSuspend(
-                isRefresh = false,
-                wavFile = wavFile,
-                pretranscribedSpeech = preTranscribedText
-            )
+            // 与其余语音链路一致：JEV 军师推理同样可能发起阻塞 HTTP，
+            // 必须登记到本次请求的取消令牌，否则取消 Job 无法中断在途请求。
+            withActivePipelineRequestCancellation {
+                executeJevCopilotInferenceSuspend(
+                    isRefresh = false,
+                    wavFile = wavFile,
+                    pretranscribedSpeech = preTranscribedText,
+                    requestCancellation = it
+                )
+            }
             return
         }
         val isSpeakToEdit = resolvedIntent == VoiceIntentMode.SPEAK_TO_EDIT
@@ -1721,35 +1760,38 @@ class VoiceController(
                 "model=${effectiveSettings.llmConfig.model}"
         )
 
-        val pipelineResult = host.aiEngine.processVoiceAudio(
-            wavFile = wavFile,
-            settings = effectiveSettings,
-            activeStyle = activeStyle,
-            targetAppName = targetAppName,
-            selectedText = if (isSpeakToEdit) effectiveSelected else "",
-            surroundingBeforeCursor = surroundingContext,
-            intentMode = resolvedIntent,
-            translateTargetLanguage = targetTranslateLang.ifBlank { settings.activeTranslateTarget },
-            preTranscribedText = effectivePreTranscribed,
-            sttTailWaitMs = sttTailWaitMs,
-            chatContextMessages = activeChatContext,
-            chatContextScreenshotBase64 = activeChatScreenshot,
-            attitudeInstruction = activeAttitudeInstruction,
-            editorDraft = if (resolvedIntent == VoiceIntentMode.HELP_ME_WRITE) snapshot.currentEditorText.trim() else "",
-            onStageChanged = { stage ->
-                host.stateFlow.update { curr ->
-                    curr.copy(
-                        voicePhase = VoicePhase.Processing(
-                            stageText = ImeLogic.stageDisplayTextForIntent(
-                                stage = stage,
-                                intentMode = resolvedIntent,
-                                targetLanguage = targetTranslateLang
+        val pipelineResult = withActivePipelineRequestCancellation { requestCancellation ->
+            host.aiEngine.processVoiceAudio(
+                wavFile = wavFile,
+                settings = effectiveSettings,
+                activeStyle = activeStyle,
+                targetAppName = targetAppName,
+                selectedText = if (isSpeakToEdit) effectiveSelected else "",
+                surroundingBeforeCursor = surroundingContext,
+                intentMode = resolvedIntent,
+                translateTargetLanguage = targetTranslateLang.ifBlank { settings.activeTranslateTarget },
+                preTranscribedText = effectivePreTranscribed,
+                sttTailWaitMs = sttTailWaitMs,
+                chatContextMessages = activeChatContext,
+                chatContextScreenshotBase64 = activeChatScreenshot,
+                attitudeInstruction = activeAttitudeInstruction,
+                editorDraft = if (resolvedIntent == VoiceIntentMode.HELP_ME_WRITE) snapshot.currentEditorText.trim() else "",
+                onStageChanged = { stage ->
+                    host.stateFlow.update { curr ->
+                        curr.copy(
+                            voicePhase = VoicePhase.Processing(
+                                stageText = ImeLogic.stageDisplayTextForIntent(
+                                    stage = stage,
+                                    intentMode = resolvedIntent,
+                                    targetLanguage = targetTranslateLang
+                                )
                             )
                         )
-                    )
-                }
-            }
-        )
+                    }
+                },
+                requestCancellation = requestCancellation
+            )
+        }
 
         pipelineResult.fold(
             onSuccess = { exec ->
@@ -1832,7 +1874,10 @@ class VoiceController(
             onFailure = { err ->
                 activeComposer?.cancelSession(rollbackWrittenText = false)
                 activeComposer = null
-                if (err is CancellationException) return
+                // 取消有两种形态：协程取消抛 CancellationException，而在途 OkHttp 请求
+                // 被 requestCancellation 中止时抛 RequestCancelledException。
+                // 二者都必须直接返回——否则 DICTATE 取消后仍会把降级文本上屏。
+                if (err is CancellationException || err is RequestCancelledException) return
                 // 降级直出：净写模式下已有识别文本、但润色/网络失败（如 429 限流、
                 // LLM 不可用）时，直接把原始识别结果上屏，而不是整体失败。
                 val fallbackText = effectivePreTranscribed?.trim().orEmpty()
@@ -1903,7 +1948,7 @@ class VoiceController(
 
         host.performKeyFeedback(strong = false)
         toastDismissJob?.cancel()
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
 
         activePipelineJob = host.scope.launch {
             val settings = host.repository.settings.value
@@ -1916,13 +1961,16 @@ class VoiceController(
                 it.copy(voicePhase = VoicePhase.Processing(stageText = "${chip.label}中..."))
             }
 
-            val transformResult = host.aiEngine.runTextTransform(
-                settings = settings,
-                activeStyle = activeStyle,
-                rawOrSelectedText = liveSelected,
-                explicitInstruction = chip.instruction,
-                targetAppName = targetAppName
-            )
+            val transformResult = withActivePipelineRequestCancellation { requestCancellation ->
+                host.aiEngine.runTextTransform(
+                    settings = settings,
+                    activeStyle = activeStyle,
+                    rawOrSelectedText = liveSelected,
+                    explicitInstruction = chip.instruction,
+                    targetAppName = targetAppName,
+                    requestCancellation = requestCancellation
+                )
+            }
 
             transformResult.fold(
                 onSuccess = { exec ->
@@ -1972,7 +2020,7 @@ class VoiceController(
                     }
                 },
                 onFailure = { err ->
-                    if (err is CancellationException) return@launch
+                    if (err is CancellationException || err is RequestCancelledException) return@launch
                     host.performHaptic(strong = true)
                     val audioRecorder = runCatching { recorder }.getOrNull()
                     val errorPhase = ImeLogic.classifyErrorFlags(
@@ -1992,7 +2040,7 @@ class VoiceController(
 
         host.performKeyFeedback(strong = false)
         toastDismissJob?.cancel()
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
 
         activePipelineJob = host.scope.launch {
             val settings = host.repository.settings.value
@@ -2025,15 +2073,18 @@ class VoiceController(
                 draftInstruction
             }
 
-            val transformResult = host.aiEngine.runTextTransform(
-                settings = settings,
-                activeStyle = activeStyle,
-                rawOrSelectedText = sourceText.ifBlank { preset.label },
-                explicitInstruction = effectiveInstruction,
-                targetAppName = targetAppName,
-                chatContextMessages = activeChatContext,
-                chatContextScreenshotBase64 = activeChatScreenshot
-            )
+            val transformResult = withActivePipelineRequestCancellation { requestCancellation ->
+                host.aiEngine.runTextTransform(
+                    settings = settings,
+                    activeStyle = activeStyle,
+                    rawOrSelectedText = sourceText.ifBlank { preset.label },
+                    explicitInstruction = effectiveInstruction,
+                    targetAppName = targetAppName,
+                    chatContextMessages = activeChatContext,
+                    chatContextScreenshotBase64 = activeChatScreenshot,
+                    requestCancellation = requestCancellation
+                )
+            }
 
             transformResult.fold(
                 onSuccess = { exec ->
@@ -2065,7 +2116,7 @@ class VoiceController(
                     }
                 },
                 onFailure = { err ->
-                    if (err is CancellationException) return@launch
+                    if (err is CancellationException || err is RequestCancelledException) return@launch
                     host.performHaptic(strong = true)
                     val audioRecorder = runCatching { recorder }.getOrNull()
                     val errorPhase = ImeLogic.classifyErrorFlags(
@@ -2103,7 +2154,7 @@ class VoiceController(
         val estimatedDurationMs =
             ((wavFile.length() - 44L).coerceAtLeast(0L) * 1000L) / (WavAudioRecorder.SAMPLE_RATE * 2L)
 
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
         activePipelineJob = host.scope.launch {
             executeVoicePipelineOnWav(wavFile, estimatedDurationMs)
         }
@@ -2305,7 +2356,7 @@ class VoiceController(
      * 避免旧请求的回填把新输入框的内容整段覆盖。
      */
     fun cancelPendingHelpWrite() {
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
         activePipelineJob = null
         resetHelpWriteBase()
     }
@@ -2328,7 +2379,10 @@ class VoiceController(
         runCatching { abortActiveStreamingSession() }
         runCatching { activeComposer?.cancelSession(rollbackWrittenText = false) }
         activeComposer = null
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
+        // Gemini Live 预建 WebSocket 必须随服务销毁回收：
+        // 旧实现只在无调用方的 onDestroy() 里做，实际销毁路径走这里会漏回收。
+        runCatching { host.aiEngine.evictLiveStreamingPrewarm() }
         activePipelineJob = null
         toastDismissJob = null
         handsFreeSilenceJob = null
@@ -2362,7 +2416,7 @@ class VoiceController(
 
         host.performKeyFeedback(strong = false)
         toastDismissJob?.cancel()
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
 
         // 请求发起瞬间固定编辑器：网络往返期间切框后，成稿不能再整框写进新输入框。
         val helpWriteTicket = captureEditorTicket()
@@ -2400,15 +2454,18 @@ class VoiceController(
                 it.copy(voicePhase = VoicePhase.Processing(stageText = "正在${preset.label}..."))
             }
 
-            val transformResult = host.aiEngine.runTextTransform(
-                settings = settings,
-                activeStyle = activeStyle,
-                rawOrSelectedText = currentDraft,
-                explicitInstruction = preset.instruction,
-                targetAppName = targetAppName,
-                chatContextMessages = emptyList(),
-                chatContextScreenshotBase64 = ""
-            )
+            val transformResult = withActivePipelineRequestCancellation { requestCancellation ->
+                host.aiEngine.runTextTransform(
+                    settings = settings,
+                    activeStyle = activeStyle,
+                    rawOrSelectedText = currentDraft,
+                    explicitInstruction = preset.instruction,
+                    targetAppName = targetAppName,
+                    chatContextMessages = emptyList(),
+                    chatContextScreenshotBase64 = "",
+                    requestCancellation = requestCancellation
+                )
+            }
 
             transformResult.fold(
                 onSuccess = { exec ->
@@ -2438,7 +2495,7 @@ class VoiceController(
                     host.showQuickActionToast("✓ 已一键成稿 · 可点 ↶ 撤回")
                 },
                 onFailure = { err ->
-                    if (err is CancellationException) return@launch
+                    if (err is CancellationException || err is RequestCancelledException) return@launch
                     host.performHaptic(strong = true)
                     val errorPhase = ImeLogic.classifyErrorFlags(
                         errorMessage = err.message ?: "生成失败，请检查网络或 API 配置",
@@ -2508,7 +2565,7 @@ class VoiceController(
                     }
                 },
                 onFailure = { err ->
-                    if (err is CancellationException) return@launch
+                    if (err is CancellationException || err is RequestCancelledException) return@launch
                     host.stateFlow.update {
                         it.copy(
                             isAskAiLoading = false,
@@ -2619,7 +2676,7 @@ class VoiceController(
 
         host.performKeyFeedback(strong = true)
         toastDismissJob?.cancel()
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
 
         activePipelineJob = host.scope.launch {
             val settings = host.repository.settings.value
@@ -2638,13 +2695,16 @@ class VoiceController(
             val directAskInstruction =
                 "用户在输入框通过 == 向你直接提问或下达写作指令。请忽略<selected_text>的选中改写语义，直接把<selected_text>当作用户的问题或指令本身，直接输出准确、简洁、立即可发送或使用的结果正文（严禁寒暄、严禁解释前缀、严禁复述问题）。"
 
-            val transformResult = host.aiEngine.runTextTransform(
-                settings = settings,
-                activeStyle = activeStyle,
-                rawOrSelectedText = query,
-                explicitInstruction = directAskInstruction,
-                targetAppName = targetAppName
-            )
+            val transformResult = withActivePipelineRequestCancellation { requestCancellation ->
+                host.aiEngine.runTextTransform(
+                    settings = settings,
+                    activeStyle = activeStyle,
+                    rawOrSelectedText = query,
+                    explicitInstruction = directAskInstruction,
+                    targetAppName = targetAppName,
+                    requestCancellation = requestCancellation
+                )
+            }
 
             transformResult.fold(
                 onSuccess = { exec ->
@@ -2719,7 +2779,7 @@ class VoiceController(
                     }
                 },
                 onFailure = { err ->
-                    if (err is CancellationException) return@launch
+                    if (err is CancellationException || err is RequestCancelledException) return@launch
                     host.performHaptic(strong = true)
                     val audioRecorder = runCatching { recorder }.getOrNull()
                     val errorPhase = ImeLogic.classifyErrorFlags(
@@ -2792,7 +2852,7 @@ class VoiceController(
         activeComposer = null
         abortActiveStreamingSession()
         host.aiEngine.evictLiveStreamingPrewarm()
-        activePipelineJob?.cancel()
+        cancelActivePipelineJob()
         toastDismissJob?.cancel()
     }
 

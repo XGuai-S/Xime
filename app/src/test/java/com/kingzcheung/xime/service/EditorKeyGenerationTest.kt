@@ -15,8 +15,8 @@ import org.junit.Test
 class EditorKeyGenerationTest {
     @Test
     fun `queued key route checks captured generation and lifecycle invalidates it`() {
-        val route = RepoFiles.mainKotlinSources.single { it.name == "ImeKeyRouter.kt" }.readText()
-        val service = RepoFiles.mainKotlinSources.single { it.name == "XimeInputMethodService.kt" }.readText()
+        val route = RepoFiles.mainKotlinSources.single { it.name == "ImeKeyRouter.kt" }.readText().replace("\r\n", "\n")
+        val service = RepoFiles.mainKotlinSources.single { it.name == "XimeInputMethodService.kt" }.readText().replace("\r\n", "\n")
         assertTrue(route.contains("val editorKeyGeneration = service.captureEditorKeyGeneration()"))
         assertTrue(route.contains("service.keyProcessingDispatcher + editorJob"))
         assertTrue(route.contains("job.invokeOnCompletion"))

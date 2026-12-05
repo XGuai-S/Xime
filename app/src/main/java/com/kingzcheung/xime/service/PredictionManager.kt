@@ -23,6 +23,9 @@ class PredictionManager(
         const val MAX_ASSOCIATION_COUNT = 20
     }
     
+    // 以下三者在按键线程与主线程之间共享读写（联想请求校验、上屏上下文），
+    // 必须保证可见性；同文件的 suppressNextPrediction 已是 @Volatile。
+    @Volatile
     private var _lastCommittedText = ""
     val lastCommittedText: String get() = _lastCommittedText
 
@@ -32,6 +35,7 @@ class PredictionManager(
      * 「重复上一次上屏」只能重复这一笔，不能把前文一起再打一遍：旧实现直接重提
     ，后者是最近 25 字的累积上下文，换行键上滑会把整段历史重复上屏。
      */
+    @Volatile
     private var _lastCommitChunk = ""
     val lastCommitChunk: String get() = _lastCommitChunk
 
@@ -40,10 +44,10 @@ class PredictionManager(
      * 使所有在途的异步预测结果失效。否则长按退格删除时，旧的联想结果会迟到并反复
      * 回填 associationCandidates，候选栏在"显示联想词 ↔ 空"之间闪动（一闪一闪）。
      */
-    private var requestEpoch = 0L
+    private val requestEpoch = java.util.concurrent.atomic.AtomicLong(0L)
 
     fun invalidatePendingPredictions() {
-        requestEpoch++
+        requestEpoch.incrementAndGet()
     }
 
     /**
@@ -149,7 +153,7 @@ class PredictionManager(
             return
         }
         
-        val epoch = requestEpoch
+        val epoch = requestEpoch.get()
         serviceScope.launch {
             try {
                 if (!AssociationManager.isInitialized()) {
@@ -159,7 +163,7 @@ class PredictionManager(
                     if (!initSuccess) {
                         Log.e(TAG, "Failed to initialize AssociationManager")
                         withContext(Dispatchers.Main) {
-                            if (epoch == requestEpoch) {
+                            if (epoch == requestEpoch.get()) {
                                 onPredictionResult(emptyList())
                             }
                         }
@@ -171,14 +175,14 @@ class PredictionManager(
 
                 withContext(Dispatchers.Main) {
                     // 代际过期说明上下文已被退格/清空修改，丢弃过期结果避免候选栏闪动
-                    if (epoch == requestEpoch) {
+                    if (epoch == requestEpoch.get()) {
                         onPredictionResult(candidates.map { it.text })
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Prediction failed", e)
                 withContext(Dispatchers.Main) {
-                    if (epoch == requestEpoch) {
+                    if (epoch == requestEpoch.get()) {
                         onPredictionResult(emptyList())
                     }
                 }

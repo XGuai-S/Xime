@@ -11,7 +11,7 @@ use anyhow::Result;
 use rquickjs::context::EvalOptions;
 use rquickjs::{AsyncContext, AsyncRuntime, Ctx, Function, Promise, TypedArray};
 
-/// eval 时标注文件名：出错堆栈显示 main.js / main.test.ts 而非 eval_script。
+/// eval 时使用稳定逻辑文件名，便于堆栈映射到实际入口产物或测试源码。
 fn eval_opts(name: &str) -> EvalOptions {
     let mut opts = EvalOptions::default();
     opts.filename = Some(name.to_string());
@@ -35,7 +35,7 @@ pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// 在给定产物目录运行插件测试。
 ///
 /// - 存在 main.test.ts：运行全部用例，返回 Some(cases)
-/// - 不存在且 `smoke=true`：仅加载 main.js（bundle + 引擎 eval）验证可加载，
+/// - 不存在且 `smoke=true`：仅加载 manifest.entry（bundle + 引擎 eval）验证可加载，
 ///   返回 Some(空)（由调用方呈现"冒烟通过"）
 /// - 不存在且 `smoke=false`：返回 None（跳过）
 pub async fn run_plugin_tests(
@@ -56,7 +56,7 @@ pub async fn run_plugin_tests(
     } else {
         String::new()
     };
-    let main_js = std::fs::read_to_string(out_dir.join("main.js"))?;
+    let main_js = std::fs::read_to_string(out_dir.join(&manifest.entry))?;
 
     let runtime = AsyncRuntime::new()?;
     let context = AsyncContext::full(&runtime).await?;

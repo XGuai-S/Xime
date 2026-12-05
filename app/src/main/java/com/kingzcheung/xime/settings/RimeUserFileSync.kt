@@ -63,6 +63,12 @@ object RimeUserFileSync {
      */
     private const val BASELINE_FILE = "rime_user_sync_baseline.txt"
 
+    /**
+     * 方案文件夹回写的基线清单（独立于主基线，避免污染三向同步）。
+     * 记录「可见 schemes/<方案>/<文件>」上次被读到时的内容指纹，用于判定用户是否真的改过该文件。
+     */
+    private const val SCHEME_EDIT_BASELINE_FILE = "rime_scheme_edit_baseline.txt"
+
     /** 冲突备份的后缀：`foo.custom.yaml.app-backup`（不满足同步后缀，不会被再次同步）。 */
     private const val CONFLICT_BACKUP_SUFFIX = ".app-backup"
 
@@ -75,7 +81,12 @@ object RimeUserFileSync {
      * `schemes/`：方案源文件的权威副本，内容与顶层镜像**完全相同**。
      * 让它参与同步会导致同一份方案内容在可见目录里出现两次、且互相覆盖。
      */
-    internal val EXCLUDED_DIRS = setOf("build", "sync", "logs", ".git", SchemaLayout.SCHEMES_DIR)
+    internal val EXCLUDED_DIRS = setOf(
+        "build", "sync", "logs", ".git", SchemaLayout.SCHEMES_DIR,
+        // schemes.tmp / schemes.old 是可见目录迁移的中间态（staging / old backup）。
+        // 不排除的话会被当成普通目录同步、并参与迁移归属，反复套娃、占空间、读失败。
+        "${SchemaLayout.SCHEMES_DIR}.tmp", "${SchemaLayout.SCHEMES_DIR}.old",
+    )
 
     /**
      * 不参与同步的文件名。
@@ -225,6 +236,8 @@ object RimeUserFileSync {
     internal val EXCLUDED_VISIBLE_DIRS: Set<String> = setOf(
         UserConfigDir.absoluteDir.name,
         SchemaLayout.SCHEMES_DIR,
+        "${SchemaLayout.SCHEMES_DIR}.tmp",
+        "${SchemaLayout.SCHEMES_DIR}.old",
     )
 
     private fun baselineFile(context: Context): File = File(context.filesDir, BASELINE_FILE)
@@ -391,6 +404,17 @@ object RimeUserFileSync {
         pruneEmptyDirs(mirror)
 
         writeBaseline(context, nextBaseline)
+
+        // 方案文件夹改动回写顶层真源（schemes/ 被排除在三向同步外，但用户可能改的是
+        // 可见 `/sdcard/rime/schemes/<方案>/<词典>`。schemes 是生成物、且本设备禁止硬链接，
+        // 若不回写，改它永远不生效。这里把「用户真改过、且能唯一映射到顶层真源」的文件
+        // 单向写回顶层，引擎/造词即读顶层，随后部署+重载生效。只回写不推可见，不动结构。）
+        val schemeEdits = runCatching { syncSchemeFolderEditsToTopLevel(context, rimeDir, mirror) }
+            .onFailure { FileLogger.w(TAG, "方案文件夹回写失败：${it.message}", it) }
+            .getOrDefault(0)
+        if (schemeEdits > 0) {
+            FileLogger.i(TAG, "方案文件夹改动回写顶层真源：$schemeEdits 个")
+        }
 
         if (pushedToVisible.isNotEmpty() || pushedToPrivate.isNotEmpty()) {
             FileLogger.i(
@@ -660,9 +684,12 @@ object RimeUserFileSync {
             }
         }
         if (!tmp.renameTo(target)) {
-            // 极少数 FUSE/外置存储上 rename 会失败：至少保证不是「半截留在正式路径」
-            runCatching { tmp.copyTo(target, overwrite = true) }
-            tmp.delete()
+            // 极少数 FUSE/外置存储上 rename 会失败：回退复制；必须把复制失败传给调用方，保留旧基线以便重试。
+            try {
+                tmp.copyTo(target, overwrite = true)
+            } finally {
+                tmp.delete()
+            }
         }
         true
     }.getOrElse {
@@ -682,6 +709,162 @@ object RimeUserFileSync {
             val backup = File(visFile.parentFile, privFile.name + CONFLICT_BACKUP_SUFFIX)
             privFile.copyTo(backup, overwrite = true)
         }.onFailure { FileLogger.w(TAG, "写冲突备份失败：${it.message}", it) }
+    }
+
+    /** 方案文件夹回写用的独立基线文件。 */
+    private fun schemeEditBaselineFile(context: Context): File = File(context.filesDir, SCHEME_EDIT_BASELINE_FILE)
+
+    private fun readSchemeEditBaseline(context: Context): Map<String, String> {
+        val file = schemeEditBaselineFile(context)
+        if (!file.isFile) return emptyMap()
+        return runCatching { parseBaseline(file.readText()) }.getOrDefault(emptyMap())
+    }
+
+    private fun writeSchemeEditBaseline(context: Context, baseline: Map<String, String>) {
+        val ok = runCatching {
+            com.kingzcheung.xime.util.AtomicFileWriter.write(schemeEditBaselineFile(context), renderBaseline(baseline))
+        }.getOrElse {
+            FileLogger.w(TAG, "写方案回写基线异常：${it.message}", it)
+            false
+        }
+        if (!ok) FileLogger.w(TAG, "写方案回写基线失败：${schemeEditBaselineFile(context).absolutePath}")
+    }
+
+    /** 方案文件夹里允许回写顶层的文件名（只认 Rime 文本配置，排除数据库/产物/冲突备份）。 */
+    internal fun isSchemeEditableFile(name: String): Boolean {
+        if (name.startsWith(".")) return false
+        if (name in EXCLUDED_NAMES) return false
+        val lower = name.lowercase()
+        if (EXCLUDED_SUFFIXES.any { lower.endsWith(it) }) return false
+        return SYNCABLE_SUFFIXES.any { lower.endsWith(it) }
+    }
+
+    /**
+     * 判定某个可见 schemes 文件是否应回写顶层真源（纯函数，可单测）。
+     *
+     * @param known   上次基线记录的可见文件指纹；null=首次（无基线）
+     * @param visHash 当前可见文件指纹
+     * @param topHash 当前顶层真源指纹（null=顶层不存在，调用方已提前排除）
+     * @return true=应把可见版本写回顶层
+     *
+     * 首次无基线一律**不写**、只记录基线：避免把"过期镜像"当成用户改动批量覆盖真源。
+     * 之后只要可见相对基线变了（用户改过）就回写。
+     */
+    internal fun schemeEditShouldWrite(
+        known: String?,
+        visHash: String,
+        topHash: String?,
+    ): Boolean {
+        if (visHash == topHash) return false // 已与真源一致，无需写
+        if (known == null) return false      // 首次：只记录基线，不写
+        return visHash != known              // 可见相对基线变了（用户改过）→ 写
+    }
+
+    /** 写回尝试后决定下一份基线；失败或真源不可读时保留旧基线，避免吞掉用户编辑。 */
+    internal fun schemeEditBaselineAfterAttempt(
+        known: String?,
+        visHash: String?,
+        topHash: String?,
+        writeAttempted: Boolean,
+        writeSucceeded: Boolean,
+    ): String? = when {
+        visHash == null || topHash == null -> known
+        writeAttempted && !writeSucceeded -> known
+        else -> visHash
+    }
+
+    /** 保留当前存在但停用的方案基线，重新启用后仍能识别期间发生的用户编辑。 */
+    internal fun preserveDisabledSchemeEditBaselines(
+        baseline: Map<String, String>,
+        enabledFolders: Set<String>,
+        existingFolders: Set<String>,
+    ): Map<String, String> = baseline.filterKeys { key ->
+        val parts = key.split('/')
+        parts.size >= 3 && parts[0] == SchemaLayout.SCHEMES_DIR &&
+            parts[1] in existingFolders && parts[1] !in enabledFolders
+    }
+
+    /**
+     * 把「可见 schemes/<方案>/<文件>」中**用户真改过**的文件单向回写到顶层真源 `files/rime/<文件>`。
+     *
+     * 背景：`schemes/` 被排除在三向同步外（[EXCLUDED_DIRS]），且本类设备普遍禁止硬链接，
+     * 导致 schemes 是独立副本、还会被 SchemaLayout 从顶层重建覆盖——用户改 schemes 永不生效。
+     * 这里做「只回写、不推可见、不动结构」的单向通道：
+     * - 只处理**当前启用方案**的文件夹（未启用方案的东西不该进顶层）；
+     * - 文件名必须在所有方案包中**唯一**（跨包重名=共享资源如 symbols/default → 跳过，防污染）；
+     * - 顶层必须已存在同名真源（不凭空造新顶层文件）；
+     * - 用独立基线判定「用户是否真改过」：已知基线且内容变了才写；首次仅当可见明显更新才写。
+     *
+     * @return 回写的文件数
+     */
+    private fun syncSchemeFolderEditsToTopLevel(context: Context, rimeDir: File, mirror: File): Int {
+        val visSchemes = File(mirror, SchemaLayout.SCHEMES_DIR)
+        if (!visSchemes.isDirectory) return 0
+        val enabled = runCatching { SchemaManager.getEnabledSchemas(context) }.getOrDefault(emptyList())
+        if (enabled.isEmpty()) return 0
+        val enabledFolders = enabled.mapNotNull {
+            runCatching { SchemaLayout.schemeFolderName(rimeDir, it) }.getOrNull()
+        }.toSet()
+        if (enabledFolders.isEmpty()) return 0
+        val packs = visSchemes.listFiles()?.filter { it.isDirectory }.orEmpty()
+        if (packs.isEmpty()) return 0
+        // 文件名在全部方案包中出现的次数：>1 视为共享/重名，回写会污染，跳过。
+        val nameCount = HashMap<String, Int>()
+        for (p in packs) {
+            p.listFiles()?.filter { it.isFile }?.forEach { nameCount.merge(it.name, 1, Int::plus) }
+        }
+        val baseline = readSchemeEditBaseline(context)
+        val existingFolders = packs.mapTo(linkedSetOf()) { it.name }
+        val next = LinkedHashMap(
+            preserveDisabledSchemeEditBaselines(baseline, enabledFolders, existingFolders)
+        )
+        var written = 0
+        for (pack in packs) {
+            if (pack.name !in enabledFolders) continue
+            for (vf in pack.listFiles()?.filter { it.isFile }.orEmpty()) {
+                val name = vf.name
+                if (!isSchemeEditableFile(name)) continue
+                if ((nameCount[name] ?: 0) != 1) continue
+                val relKey = "${SchemaLayout.SCHEMES_DIR}/${pack.name}/$name"
+                val known = baseline[relKey]
+                val top = File(rimeDir, name)
+                val visHash = hashOrNull(vf)
+                val topHash = hashOrNull(top)
+                if (visHash == null || topHash == null) {
+                    if (vf.isFile && visHash == null) FileLogger.w(TAG, "可见方案文件读取失败，本轮跳过：$relKey")
+                    if (top.isFile && topHash == null) FileLogger.w(TAG, "方案文件真源读取失败，本轮跳过：$relKey")
+                    val nextHash = schemeEditBaselineAfterAttempt(
+                        known = known,
+                        visHash = visHash,
+                        topHash = topHash,
+                        writeAttempted = false,
+                        writeSucceeded = false,
+                    )
+                    if (nextHash != null) next[relKey] = nextHash
+                    continue
+                }
+                val shouldWrite = schemeEditShouldWrite(
+                    known = known,
+                    visHash = visHash,
+                    topHash = topHash,
+                )
+                val writeSucceeded = !shouldWrite || copyFile(vf, top)
+                if (shouldWrite && writeSucceeded) {
+                    written++
+                    FileLogger.i(TAG, "方案文件夹改动回写顶层真源：${pack.name}/$name")
+                }
+                val nextHash = schemeEditBaselineAfterAttempt(
+                    known = known,
+                    visHash = visHash,
+                    topHash = topHash,
+                    writeAttempted = shouldWrite,
+                    writeSucceeded = writeSucceeded,
+                )
+                if (nextHash != null) next[relKey] = nextHash
+            }
+        }
+        writeSchemeEditBaseline(context, next)
+        return written
     }
 
     private fun readBaseline(context: Context): Map<String, String> {

@@ -182,6 +182,12 @@ object SettingsPreferences {
         return getPrefs(context).getBoolean(KEY_LONG_PRESS_DIRECT_COMMIT, true)
     }
 
+    internal fun syncLongPressDirectCommitState(prefs: SharedPreferences) {
+        LongPressDirectCommitState.applyRestoredValue(
+            prefs.getBoolean(KEY_LONG_PRESS_DIRECT_COMMIT, true)
+        )
+    }
+
     fun setLongPressDirectCommit(context: Context, enabled: Boolean) {
         getPrefs(context).edit().putBoolean(KEY_LONG_PRESS_DIRECT_COMMIT, enabled).apply()
         // 同步镜像：键盘常驻不重建，只改 SharedPreferences 的话键位仍按旧值走
@@ -652,6 +658,20 @@ object SettingsPreferences {
         getPrefs(context).edit().putBoolean(KEY_STT_KEEP_ENGINE_ALIVE, enabled).apply()
     }
 
+    // ---- 同步/备份：参与的词库方案选择（空 = 同步与备份均不可用） ----
+
+    /** 参与「词条同步 / 完整备份」的输入方案 schemaId 集合；空集表示未选择、功能不可用。 */
+    fun getBackupSchemas(context: Context): Set<String> {
+        val raw = getPrefs(context).getString("backup_schemas", "") ?: ""
+        return raw.split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
+    }
+
+    fun setBackupSchemas(context: Context, schemaIds: Set<String>) {
+        getPrefs(context).edit()
+            .putString("backup_schemas", schemaIds.filter { it.isNotBlank() }.sorted().joinToString(","))
+            .apply()
+    }
+
     // ---- 插件网络授权（per plugin per host） ----
 
     /** 插件已获用户授权的域名集合。 */
@@ -742,6 +762,16 @@ object SettingsPreferences {
 
     fun setLastRimeSyncAt(context: Context, at: Long) {
         getPrefs(context).edit().putLong(KEY_LAST_RIME_SYNC_AT, at).apply()
+    }
+
+    /** 自动备份周期的用户覆盖值（小时）；null=未设置(回退 xime.yaml)，0=关闭自动备份。 */
+    fun getAutoBackupIntervalHours(context: Context): Int? {
+        val p = getPrefs(context)
+        return if (p.contains("auto_backup_interval_hours")) p.getInt("auto_backup_interval_hours", 24) else null
+    }
+
+    fun setAutoBackupIntervalHours(context: Context, hours: Int) {
+        getPrefs(context).edit().putInt("auto_backup_interval_hours", hours).apply()
     }
 
     /** 上次生成完整备份包的时间（云端立即备份或本地导出成功时更新；毫秒时间戳，0=从未）。 */
@@ -1160,6 +1190,12 @@ object LongPressDirectCommitState {
     val enabled = androidx.compose.runtime.mutableStateOf(false)
 
     private var initialized = false
+
+    /** 设置备份写回 SharedPreferences 后同步键盘正在观察的镜像。 */
+    internal fun applyRestoredValue(value: Boolean) {
+        initialized = true
+        enabled.value = value
+    }
 
     /** 首次读取时用持久化值初始化；之后以 [enabled] 为准。 */
     fun ensureInitialized(context: android.content.Context) {

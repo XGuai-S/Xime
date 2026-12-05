@@ -279,8 +279,12 @@ test('pull 图片：先 GET 元数据再 GET blob，字节取自 resp.body', asy
   assert.equal(profile.hasData, true);
   assert.equal(profile.text, '');
   assert.equal(profile.dataName, IMAGE_NAME);
-  assert.equal(profile.data === undefined ? -1 : profile.data.length, PNG_MAGIC.length, '原图字节');
-  assert.equal(profile.data === undefined ? -1 : profile.data[0], 0x89, '二进制未被文本解码破坏');
+  assert.equal(profile.data, undefined, '附件字节不跨 JS 桥');
+  const downloaded = __ximeMock.blobBytes(profile.dataBlobId);
+  assert.equal(downloaded === null ? -1 : downloaded.length, PNG_MAGIC.length, '原图字节');
+  assert.equal(downloaded === null ? -1 : downloaded[0], 0x89, '二进制未被文本解码破坏');
+  assert.equal(requestAt(before + 1).transfer, 'download');
+  await host.http.releaseBlob(profile.dataBlobId);
   assert.equal(requestCount() - before, 2, '元数据 + 附件');
   assert.equal(requestAt(before + 1).url, b.blob(IMAGE_NAME));
   assert.equal(host.config.get('lastEtag'), '"img-etag"', '缓存元数据 ETag');
@@ -547,12 +551,14 @@ test('回环：图片 push 写出的元数据 + blob 可被 pull 还原为同一
   assert.equal(pulled.type, 'image');
   assert.equal(pulled.hasData, true);
   assert.equal(pulled.dataName, IMAGE_NAME);
-  assert.equal(pulled.data.length, PNG_MAGIC.length, '附件字节长度一致');
+  const downloaded = __ximeMock.blobBytes(pulled.dataBlobId)!;
+  assert.equal(downloaded.length, PNG_MAGIC.length, '附件字节长度一致');
   let identical = true;
   for (let i = 0; i < PNG_MAGIC.length; i++) {
-    if (pulled.data[i] !== PNG_MAGIC[i]) identical = false;
+    if (downloaded[i] !== PNG_MAGIC[i]) identical = false;
   }
   assert.ok(identical, '原图字节应逐字节一致（未被文本解码破坏）');
+  await host.http.releaseBlob(pulled.dataBlobId);
 });
 
 // ============================================================
@@ -683,6 +689,99 @@ test('pull：远端附件名含 ".." 段时清 ETag 且不抛异常（不可信�
   assert.equal(await plugin().clipboardSync.pull(), null, '不能拿不可信附件名去拼对象地址');
   const etag = host.config.get('lastEtag');
   assert.ok(etag === null || etag === '', '必须清 ETag，否则坏记录被 304 永久跳过');
+});
+
+function imageWire(): string {
+  return JSON.stringify({ type: 'image', hash: '', has_data: true, data_name: 'legacy.png', size: 1 });
+}
+
+test('9MiB 和 20MiB 下载交接句柄并继续使用原签名URL', async () => {
+  for (const size of [9 * 1024 * 1024, 20 * 1024 * 1024]) {
+    const b = useBucket('xime-large-' + size);
+    __ximeMock.addHttpResponse('GET', b.url, { status: 200, text: imageWire() });
+    __ximeMock.addHttpResponse('GET', b.blob('legacy.png'), { status: 200, body: PNG_MAGIC, size });
+    const profile = await plugin().clipboardSync.pull();
+    assert.ok(typeof profile.dataBlobId === 'string');
+    assert.equal(profile.data, undefined);
+    assert.equal(profile.size, size);
+    assert.equal(lastRequest().transfer, 'download');
+    assert.equal(lastRequest().url, b.blob('legacy.png'));
+    assert.equal(lastRequest().headers['x-amz-content-sha256'], 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+    await host.http.releaseBlob(profile.dataBlobId);
+  }
+});
+
+test('坏下载句柄和大小均拒绝并保留旧 ETag，下一轮可重试', async () => {
+  const cases: XimeTestMockResponse[] = [
+    { blobId: null, size: 1 }, { blobId: '', size: 1 }, { blobId: ' ', size: 1 },
+    { blobId: 'empty-blob', size: 0 }, { blobId: 'large-blob', size: 20 * 1024 * 1024 + 1 },
+    { blobId: 'unknown-size', size: -1 }, { blobId: 'nan-size', size: NaN },
+    { blobId: 'fraction-size', size: 1.5 }, { status: 404, blobId: 'non-2xx', size: 1 },
+  ];
+  for (let i = 0; i < cases.length; i++) {
+    const b = useBucket('xime-invalid-' + i);
+    host.config.set('lastEtag', 'old');
+    __ximeMock.addHttpResponse('GET', b.url, { status: 200, headers: { ETag: 'new' }, text: imageWire() });
+    let tries = 0;
+    __ximeMock.addHttpResponse('GET', b.blob('legacy.png'), () => ++tries === 1
+      ? { status: 200, body: PNG_MAGIC, ...cases[i] }
+      : { status: 200, body: PNG_MAGIC });
+    const beforeRelease = __ximeMock.releasedBlobs.length;
+    assert.equal(await plugin().clipboardSync.pull(), null);
+    assert.equal(host.config.get('lastEtag'), 'old');
+    if (cases[i].blobId) assert.equal(__ximeMock.releasedBlobs.length, beforeRelease + 1);
+    const retried = await plugin().clipboardSync.pull();
+    assert.ok(retried !== null);
+    assert.equal(host.config.get('lastEtag'), 'new');
+    await host.http.releaseBlob(retried.dataBlobId);
+  }
+});
+
+test('释放异常不覆盖失败结果，onPullError 失效已缓存 ETag', async () => {
+  const b = useBucket('xime-release-failure');
+  host.config.set('lastEtag', 'old');
+  __ximeMock.addHttpResponse('GET', b.url, { status: 200, headers: { ETag: 'new' }, text: imageWire() });
+  __ximeMock.addHttpResponse('GET', b.blob('legacy.png'), { status: 200, blobId: 'release-failure', size: 0 });
+  const release = host.http.releaseBlob;
+  let attempted = false;
+  host.http.releaseBlob = async () => { attempted = true; throw new Error('release failed'); };
+  try {
+    assert.equal(await plugin().clipboardSync.pull(), null);
+    assert.ok(attempted);
+    assert.equal(host.config.get('lastEtag'), 'old');
+  } finally { host.http.releaseBlob = release; await release('release-failure'); }
+  plugin().clipboardSync.onPullError();
+  assert.equal(host.config.get('lastEtag'), null);
+});
+
+test('交接前异常释放已下载句柄且保持旧ETag', async () => {
+  const b = useBucket('xime-handover-failure');
+  host.config.set('lastEtag', 'old');
+  __ximeMock.addHttpResponse('GET', b.url, { status: 200, headers: { ETag: 'new' }, text: imageWire() });
+  __ximeMock.addHttpResponse('GET', b.blob('legacy.png'), { status: 200, body: PNG_MAGIC });
+  const set = host.config.set;
+  const before = __ximeMock.releasedBlobs.length;
+  host.config.set = (key, value) => { if (key === 'lastEtag') throw new Error('cache failed'); set(key, value); };
+  try {
+    assert.equal(await plugin().clipboardSync.pull(), null);
+    assert.equal(host.config.get('lastEtag'), 'old');
+    assert.equal(__ximeMock.releasedBlobs.length, before + 1);
+  } finally { host.config.set = set; }
+});
+
+test('附件503仍退避12轮，随后重新下载', async () => {
+  const b = useBucket('xime-blob-throttle');
+  __ximeMock.addHttpResponse('GET', b.url, { status: 200, text: imageWire() });
+  let tries = 0;
+  __ximeMock.addHttpResponse('GET', b.blob('legacy.png'), () => ++tries === 1
+    ? { status: 503 } : { status: 200, body: PNG_MAGIC });
+  assert.equal(await plugin().clipboardSync.pull(), null);
+  const before = requestCount();
+  for (let i = 0; i < 12; i++) assert.equal(await plugin().clipboardSync.pull(), null);
+  assert.equal(requestCount(), before);
+  const retried = await plugin().clipboardSync.pull();
+  assert.ok(retried !== null);
+  await host.http.releaseBlob(retried.dataBlobId);
 });
 
 // ============================================================

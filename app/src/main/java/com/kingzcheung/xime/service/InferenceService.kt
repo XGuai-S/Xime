@@ -162,6 +162,14 @@ class InferenceService : Service() {
         }
 
         override fun processAudioBytes(input: ByteArray, sampleRate: Int): ByteArray {
+            // 16-bit PCM 必须成对读取：奇数长度输入原先会在 i+1 越界，
+            // 异常又被客户端吞掉且无日志，表现为"本地推理静默失效"。
+            if (input.size < 2 || input.size % 2 != 0) {
+                if (input.size % 2 != 0) {
+                    android.util.Log.w("InferenceService", "processAudioBytes: 奇数长度 ${input.size}，按原样返回")
+                }
+                return input
+            }
             var maxSample = 0
             for (i in input.indices step 2) {
                 val low = input[i].toInt() and 0xFF

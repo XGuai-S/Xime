@@ -40,7 +40,7 @@ object AutoBackup {
 
     /** 从 xime.yaml 读取自动备份周期；`auto_interval_hours <= 0` 表示关闭。 */
     private fun intervalMs(context: Context): Long? {
-        val hours = KeysConfigHelper.loadBackupConfig(context).autoIntervalHours
+        val hours = BackupManager.effectiveAutoBackupIntervalHours(context)
         if (hours <= 0) return null
         return hours * 60 * 60 * 1000L
     }

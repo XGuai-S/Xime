@@ -5,6 +5,8 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
 import com.kingzcheung.xime.util.FileLogger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
@@ -32,9 +34,13 @@ object ModelRuntime {
     )
 
     private class State {
-        @Volatile var refCount = 0
-        @Volatile var loaded = false
-        @Volatile var hot = false
+        val lock = Any()
+        var refCount = 0
+        var loaded = false
+        var hot = false
+        var revision = 0L
+        var loadingRevision: Long? = null
+        var pendingRelease: CompletableDeferred<Unit>? = null
         val mutex = Mutex()
     }
 
@@ -73,19 +79,27 @@ object ModelRuntime {
      * 由引擎在初始化成功后调用，标记模型为已加载。
      * 用于引擎自注册场景（引擎在 [initialize] 内主动同步状态到 ModelRuntime）。
      */
-    fun markLoaded(id: String) {
+    fun markLoaded(id: String): Boolean {
         val state = states.getOrPut(id) { State() }
-        if (!state.loaded) {
-            state.loaded = true
-            state.refCount = 1
+        return synchronized(state.lock) {
+            if (state.pendingRelease != null ||
+                state.loadingRevision?.let { it != state.revision } == true
+            ) return@synchronized false
+            if (!state.loaded) {
+                state.loaded = true
+                state.refCount = 1
+            }
+            true
         }
     }
 
     /** 由引擎在释放后调用，标记模型为未加载。 */
     fun markUnloaded(id: String) {
-        states[id]?.let {
-            it.loaded = false
-            it.refCount = 0
+        val state = states.getOrPut(id) { State() }
+        synchronized(state.lock) {
+            state.revision++
+            state.loaded = false
+            state.refCount = 0
         }
     }
 
@@ -100,24 +114,55 @@ object ModelRuntime {
             return false
         }
         val state = states.getOrPut(id) { State() }
-        state.mutex.withLock {
-            if (state.loaded) {
-                state.refCount++
-                FileLogger.d(TAG, "${reg.label}: already loaded (refCount=${state.refCount})")
-                return true
+        return state.mutex.withLock {
+            var revision: Long
+            while (true) {
+                val pending = synchronized(state.lock) {
+                    val releasing = state.pendingRelease
+                    if (releasing == null) {
+                        if (state.loaded) {
+                            state.refCount++
+                            return true
+                        }
+                        state.loadingRevision = state.revision
+                    }
+                    releasing
+                }
+                if (pending == null) {
+                    revision = synchronized(state.lock) { state.loadingRevision!! }
+                    break
+                }
+                pending.await()
             }
             FileLogger.i(TAG, "${reg.label}: loading...")
-            state.loaded = try {
+            val loaded = try {
                 reg.loader()
+            } catch (e: CancellationException) {
+                val acquired = synchronized(state.lock) {
+                    state.loadingRevision = null
+                    state.revision == revision && state.loaded
+                }
+                if (acquired) unload(id)
+                throw e
             } catch (e: Exception) {
                 FileLogger.e(TAG, "${reg.label}: load failed", e)
                 false
             }
-            if (state.loaded) {
-                state.refCount = 1
-                FileLogger.i(TAG, "${reg.label}: loaded (refCount=1)")
+            synchronized(state.lock) {
+                state.loadingRevision = null
+                if (state.revision != revision || state.pendingRelease != null) {
+                    return@synchronized false
+                }
+                // 引擎可能已 markLoaded，期间 tryLoad 取得的引用不能被重置。
+                if (loaded && !state.loaded) {
+                    state.loaded = true
+                    state.refCount = 1
+                } else if (!loaded) {
+                    state.loaded = false
+                    state.refCount = 0
+                }
+                loaded
             }
-            return state.loaded
         }
     }
 
@@ -127,9 +172,11 @@ object ModelRuntime {
      */
     fun tryLoad(id: String): Boolean {
         val state = states[id] ?: return false
-        if (!state.loaded) return false
-        state.refCount++
-        return true
+        return synchronized(state.lock) {
+            if (!state.loaded || state.pendingRelease != null) return@synchronized false
+            state.refCount++
+            true
+        }
     }
 
     /**
@@ -139,61 +186,70 @@ object ModelRuntime {
     fun unload(id: String) {
         val state = states[id] ?: return
         val reg = registry[id] ?: return
+        val pending = synchronized(state.lock) {
+            state.refCount = (state.refCount - 1).coerceAtLeast(0)
+            if (state.refCount == 0 && !state.hot) beginRelease(state) else null
+        } ?: return
+        release(reg, state, pending)
+    }
 
-        state.refCount = (state.refCount - 1).coerceAtLeast(0)
-        if (state.refCount == 0 && !state.hot && state.loaded) {
-            FileLogger.i(TAG, "${reg.label}: releasing (refCount=0, !hot)")
-            try {
-                reg.releaser()
-            } catch (e: Exception) {
-                FileLogger.e(TAG, "${reg.label}: release failed", e)
+    // 调用方持有短锁；先发布门闩，防止新 load 抢在旧 releaser 执行前加载。
+    private fun beginRelease(state: State): CompletableDeferred<Unit>? {
+        if (state.pendingRelease != null ||
+            (!state.loaded && state.loadingRevision != state.revision)
+        ) return null
+        state.revision++
+        state.loaded = false
+        state.refCount = 0
+        return CompletableDeferred<Unit>().also { state.pendingRelease = it }
+    }
+
+    private fun release(reg: Registration, state: State, pending: CompletableDeferred<Unit>) {
+        try {
+            reg.releaser()
+        } catch (e: Exception) {
+            FileLogger.e(TAG, "${reg.label}: release failed", e)
+        } finally {
+            synchronized(state.lock) {
+                if (state.pendingRelease === pending) state.pendingRelease = null
             }
-            state.loaded = false
+            pending.complete(Unit)
         }
     }
 
     /** 标记模型为常驻（HOT），[onTrimMemory] 和引用归零不会释放它。 */
     fun keepWarm(id: String) {
-        states[id]?.hot = true
+        states[id]?.let { state -> synchronized(state.lock) { state.hot = true } }
     }
 
     /** 取消常驻标记，允许引用归零时释放。 */
     fun releaseWarm(id: String) {
-        states[id]?.hot = false
+        states[id]?.let { state -> synchronized(state.lock) { state.hot = false } }
     }
 
     /** 查询模型是否已加载。 */
-    fun isLoaded(id: String): Boolean = states[id]?.loaded ?: false
+    fun isLoaded(id: String): Boolean =
+        states[id]?.let { state -> synchronized(state.lock) { state.loaded } } ?: false
 
     /** 返回所有已加载模型及其常驻状态。 */
-    fun getLoadedModels(): Map<String, Boolean> =
-        states.filter { it.value.loaded }.mapValues { it.value.hot }
+    fun getLoadedModels(): Map<String, Boolean> = buildMap {
+        states.forEach { (id, state) ->
+            synchronized(state.lock) { if (state.loaded) put(id, state.hot) }
+        }
+    }
 
     /**
      * 响应系统内存压力。
      * [ComponentCallbacks2.TRIM_MEMORY_MODERATE] 及以上释放所有非 HOT 模型。
      */
     fun onTrimMemory(level: Int) {
-        val shouldRelease = level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
-        if (!shouldRelease) return
-
-        val toRelease = states.filter { (_, state) ->
-            state.loaded && !state.hot
-        }
-
-        if (toRelease.isEmpty()) return
-
-        FileLogger.i(TAG, "onTrimMemory($level): releasing ${toRelease.size} model(s)")
-        toRelease.forEach { (id, state) ->
-            val reg = registry[id]
-            FileLogger.i(TAG, "  releasing: ${reg?.label ?: id}")
-            try {
-                reg?.releaser?.invoke()
-            } catch (e: Exception) {
-                FileLogger.e(TAG, "  release failed: ${reg?.label ?: id}", e)
-            }
-            state.loaded = false
-            state.refCount = 0
+        if (level < ComponentCallbacks2.TRIM_MEMORY_MODERATE) return
+        states.forEach { (id, state) ->
+            val reg = registry[id] ?: return@forEach
+            val pending = synchronized(state.lock) {
+                if (!state.hot) beginRelease(state) else null
+            } ?: return@forEach
+            release(reg, state, pending)
         }
     }
 

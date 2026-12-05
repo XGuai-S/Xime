@@ -70,6 +70,19 @@ class PluginRegistry(private val context: Application) {
         synchronized(this) { plugins.remove(id) }
     }
 
+    /** 启停必须先成功落盘；失败时不发布新的内存状态。 */
+    internal fun setPluginEnabled(id: String, enabled: Boolean): Boolean = synchronized(this) {
+        val plugin = plugins[id] ?: return@synchronized false
+        if (plugin.enabled == enabled) return@synchronized true
+        try {
+            publishInstalledPlugin(id) { plugin.copy(enabled = enabled) }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "插件启停状态写入失败: $id", e)
+            false
+        }
+    }
+
     internal fun publishInstalledPlugin(
         id: String,
         create: (PluginInfo?) -> PluginInfo

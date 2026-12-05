@@ -134,6 +134,9 @@ var __mock = {
   clock: 0,                           // 0 = 真实时钟；>0 = 固定 epoch 秒
   httpRoutes: [],                     // {method, pattern, handler}
   httpRequests: [],                   // 已发起的请求记录（供断言）
+  blobs: {},
+  nextBlobId: 1,
+  releasedBlobs: [],
   sseRoutes: [],                      // {url, sessionId, events, done}
   sseSessions: {},                    // sessionId -> {events, done, idx}
   nextSseId: 1,
@@ -158,6 +161,8 @@ globalThis.__ximeMock = {
     __mock.httpRoutes.push({ method: String(method).toUpperCase(), pattern: pattern, resp: resp });
   },
   httpRequests: __mock.httpRequests,
+  blobBytes: function (id) { return __mock.blobs[id] || null; },
+  releasedBlobs: __mock.releasedBlobs,
 
   // ---- SSE stub ----
   //  events: [{data, event?}] 按序投递后 onDone；也可 {chunk: async (req,url)=>string[]}
@@ -167,7 +172,7 @@ globalThis.__ximeMock = {
   pushSse: function (sessionId, data) {
     var sess = __mock.sseSessions[sessionId];
     if (!sess) throw new Error('[test-env] 未知 SSE 会话: ' + sessionId);
-    deliverSse(sess, { data: data });
+    deliverSse(sessionId, sess, { data: data });
   },
 
   // ---- WebSocket stub ----
@@ -189,7 +194,8 @@ globalThis.__ximeMock = {
 
 // ---- host 树（按 d.ts v3 契约） ----
 globalThis.host = {
-  sdkVersion: '3.0.0',
+  // 与宿主 JsPluginContract.SDK_VERSION 保持一致，避免测试期能力分支与真机不同。
+  sdkVersion: '3.1.0',
   has: function (cap) {
     return Object.prototype.hasOwnProperty.call(globalThis.host, cap);
   },
@@ -299,12 +305,33 @@ globalThis.host = {
       } else if (resp.body !== undefined) {
         throw new globalThis.XimeError('E_INVALID', '[test-env] stub resp.body 需为 Uint8Array，或使用 text');
       }
-      return {
+      var result = {
         status: status,
         headers: headers,
         body: bodyBytes,
         text: globalThis.__ximeNative.textDecode(bodyBytes),
       };
+      if ('blobId' in resp) result.blobId = resp.blobId;
+      if ('size' in resp) result.size = resp.size;
+      return result;
+    },
+    download: async function (method, url, headers, timeoutMillis) {
+      var requestIndex = __mock.httpRequests.length;
+      var response = await host.http.request(method, url, headers, null, timeoutMillis);
+      __mock.httpRequests[requestIndex].transfer = 'download';
+      if (response.status >= 200 && response.status < 300) {
+        var id = 'blobId' in response ? response.blobId : 'mock-blob-' + __mock.nextBlobId++;
+        var size = 'size' in response ? response.size : response.body.length;
+        if (typeof id === 'string' && id !== '') __mock.blobs[id] = response.body;
+        return { status: response.status, headers: response.headers,
+          body: new Uint8Array(0), text: '', blobId: id, size: size };
+      }
+      return response;
+    },
+    releaseBlob: async function (id) {
+      __mock.releasedBlobs.push(id);
+      delete __mock.blobs[id];
+      return true;
     },
     stream: async function (url, headers, timeoutMillis, method, body) {
       var route = __mock.sseRoutes.find(function (r) { return matchPattern(r.url, url); });
@@ -406,8 +433,6 @@ async function deliverSseLoop(sessionId, sess) {
   while (sess.idx < sess.events.length) {
     var ev = sess.events[sess.idx++];
     await Promise.resolve();
-    callSlot('sse', [{ data: ev.data, event: ev.event }].length === 2
-      ? [] : [{ data: ev.data }]);
     // 投递到 plugin.sse.onData(sessionId, text)
     var p = globalThis.plugin;
     if (p && p.sse && typeof p.sse.onData === 'function') {
@@ -420,13 +445,14 @@ async function deliverSseLoop(sessionId, sess) {
   }
 }
 
-function deliverSse(sess, ev) {
+function deliverSse(sessionId, sess, ev) {
   if (!sess) return;
   sess.events.splice(sess.idx, 0, ev);
   sess.idx++;
   var p = globalThis.plugin;
   if (p && p.sse && typeof p.sse.onData === 'function') {
-    p.sse.onData(__mock.nextSseId - 1, ev.data);
+    // 必须用会话自身 id：并发多会话时 __mock.nextSseId - 1 会串到别的会话。
+    p.sse.onData(sessionId, ev.data);
   }
 }
 

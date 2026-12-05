@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import com.kingzcheung.xime.util.FileLogger
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.Base64
@@ -223,8 +224,11 @@ class SecretVault(
         if (clean.isEmpty()) {
             store.remove(key)
         } else {
-            val encrypted = runCatching { cipher.encrypt(clean) }.getOrDefault("")
-            if (encrypted.isNotEmpty()) {
+            val encrypted = runCatching { cipher.encrypt(clean) }.getOrNull()
+            if (encrypted.isNullOrEmpty()) {
+                // 静默丢弃会让用户只看到"未配置 API Key"却查不出原因。
+                FileLogger.w("SecretVault", "凭据加密失败，未写入: $key")
+            } else {
                 store.putString(key, encrypted)
             }
         }
@@ -233,7 +237,11 @@ class SecretVault(
     fun getSecret(key: String): String {
         val rawCipher = store.getString(key, null) ?: return ""
         if (rawCipher.isBlank()) return ""
-        return runCatching { cipher.decrypt(rawCipher) }.getOrDefault("")
+        return runCatching { cipher.decrypt(rawCipher) }.getOrElse {
+            // 解密失败（Keystore 密钥被清除/损坏）与"未配置"表现相同，必须留证。
+            FileLogger.w("SecretVault", "凭据解密失败，返回空值: $key", it)
+            ""
+        }
     }
 
     fun getRawCiphertext(key: String): String? = store.getString(key, null)
@@ -241,16 +249,24 @@ class SecretVault(
     fun saveSecretsFromSettings(settings: AppSettings) {
         val updates = LinkedHashMap<String, String?>()
 
-        fun encodeOrNull(plain: String): String? {
+        fun putEncoded(key: String, plain: String) {
             val trimmed = plain.trim()
-            if (trimmed.isEmpty()) return null
-            return runCatching { cipher.encrypt(trimmed) }.getOrNull()
+            if (trimmed.isEmpty()) {
+                updates[key] = null
+                return
+            }
+            val encrypted = runCatching { cipher.encrypt(trimmed) }.getOrNull()
+            if (encrypted == null) {
+                FileLogger.w("SecretVault", "凭据加密失败，保留原密文不覆盖: $key")
+                return
+            }
+            updates[key] = encrypted
         }
 
-        updates[KEY_STT_API_KEY] = encodeOrNull(settings.sttConfig.apiKey)
-        updates[KEY_LLM_API_KEY] = encodeOrNull(settings.llmConfig.apiKey)
-        updates[KEY_MM_API_KEY] = encodeOrNull(settings.multimodalConfig.apiKey)
-        updates[KEY_JEV_API_KEY] = encodeOrNull(settings.jevLlmConfig.apiKey)
+        putEncoded(KEY_STT_API_KEY, settings.sttConfig.apiKey)
+        putEncoded(KEY_LLM_API_KEY, settings.llmConfig.apiKey)
+        putEncoded(KEY_MM_API_KEY, settings.multimodalConfig.apiKey)
+        putEncoded(KEY_JEV_API_KEY, settings.jevLlmConfig.apiKey)
 
         // Track existing vault secret keys so removed provider entries are also cleaned up
         val activeVaultSecretKeys = HashSet<String>()
@@ -261,8 +277,8 @@ class SecretVault(
             val sttSlot = vaultSttApiKeyName(id)
             activeVaultSecretKeys.add(apiSlot)
             activeVaultSecretKeys.add(sttSlot)
-            updates[apiSlot] = encodeOrNull(cred.apiKey)
-            updates[sttSlot] = encodeOrNull(cred.sttApiKey)
+            putEncoded(apiSlot, cred.apiKey)
+            putEncoded(sttSlot, cred.sttApiKey)
         }
 
         for (existingKey in store.getAllKeys()) {

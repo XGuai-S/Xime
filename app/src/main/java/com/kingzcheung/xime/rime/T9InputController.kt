@@ -439,6 +439,10 @@ class T9InputController(
         rimeEngine.t9FlushRimeInput()
         val undoneCount = rimeEngine.t9GetAndConsumeUndoneRightCommitCount()
         val data = fetchAll()
+        // 与 refreshOnBackground 同款守卫：拿不到 rimeLock（部署/编译中）时 fetchAll
+        // 返回的是「空面板」合成快照，照常下发会把左栏/候选栏清空、UI 与 C++ pending 脱节。
+        // 此时只回调撤销计数与退格结果，保持上一轮 UI 快照。
+        val stale = rimeEngine.wasLastResultStale()
         val (finalResult, injections) = transformInjections(data.result)
         val composition = finalResult.toComposition()
         val deleteResult = if (result) DeleteResult.DELETED else DeleteResult.NOT_CONSUMED
@@ -449,7 +453,7 @@ class T9InputController(
             if (undoneCount > 0) {
                 onRightCommitUndone?.invoke(undoneCount)
             }
-            if (gen == uiGeneration) {
+            if (!stale && gen == uiGeneration) {
                 onCompositionRefresh?.invoke(composition, injections)
                 applyCandidates(finalResult, data.panel, data.options)
             }

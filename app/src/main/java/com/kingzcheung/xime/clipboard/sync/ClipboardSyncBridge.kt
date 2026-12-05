@@ -16,6 +16,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * 剪贴板同步引擎（仿 ximed SyncEngine）。
@@ -80,6 +81,27 @@ class ClipboardSyncBridge(
                 ?: return DEFAULT_PULL_MIN_INTERVAL_MS
             return seconds.coerceIn(PULL_INTERVAL_SECONDS_MIN, PULL_INTERVAL_SECONDS_MAX) * 1000L
         }
+
+        internal fun imageAlreadyPushed(imageHash: String, lastPushedHash: String?): Boolean =
+            imageHash.isNotEmpty() && imageHash == lastPushedHash
+
+        /** 按文件当前长度预分配一次，拒绝超限、空文件及读取期间被替换/增长的内容。 */
+        internal fun readImageFileBounded(file: File, maxBytes: Long): ByteArray? {
+            if (maxBytes <= 0) return null
+            val length = file.length()
+            if (length <= 0 || length > maxBytes || length > Int.MAX_VALUE) return null
+            val bytes = ByteArray(length.toInt())
+            file.inputStream().use { input ->
+                var offset = 0
+                while (offset < bytes.size) {
+                    val read = input.read(bytes, offset, bytes.size - offset)
+                    if (read < 0) return null
+                    if (read > 0) offset += read
+                }
+                if (input.read() >= 0) return null
+            }
+            return bytes
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -118,7 +140,9 @@ class ClipboardSyncBridge(
 
     /** 自写回声抑制窗口：拉取后写回本机剪贴板会触发一次 clipboardChanged。 */
     private val selfEchoWindowMs = 5 * 60 * 1000L
+    @Volatile
     private var textSelfWrittenAt = 0L
+    @Volatile
     private var imageSelfWrittenAt = 0L
 
     /**
@@ -253,13 +277,22 @@ class ClipboardSyncBridge(
             Log.d(TAG, "Image file missing, skip push (${item.imagePath})")
             return
         }
-        val bytes = try {
-            file.readBytes()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to read clipboard image, skip push", e)
+        if (imageAlreadyPushed(item.imageHash, imageLastHash)) {
+            Log.d(TAG, "No change, skip image push")
             return
         }
-        if (bytes.isEmpty()) return
+        val bytes = try {
+            readImageFileBounded(file, ClipboardManager.SYNC_IMAGE_HARD_MAX_BYTES)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read clipboard image, skip push", e)
+            imageRetryUntil = System.currentTimeMillis() + PUSH_RETRY_BACKOFF_MS
+            return
+        }
+        if (bytes == null) {
+            FileLogger.w(TAG, "剪贴板图片为空、读取中变化或超过同步上限，跳过推送")
+            imageRetryUntil = System.currentTimeMillis() + PUSH_RETRY_BACKOFF_MS
+            return
+        }
 
         val extension = file.extension.lowercase().ifEmpty {
             ClipboardImageStore.sniffExtension(bytes) ?: "png"
@@ -364,7 +397,17 @@ class ClipboardSyncBridge(
         imageLastHash = hash
         imageSelfWritten = hash
         imageSelfWrittenAt = System.currentTimeMillis()
-        val path = clipboardManager.importImageFromSync(data, remote.dataName)
+        // 入库走 Room DAO 与图片落盘，可能抛异常；异常路径同样要回滚去重状态，
+        // 否则同内容下次被 isSelfWrittenEcho 命中直接跳过，用户永远拿不到该图。
+        val path = try {
+            clipboardManager.importImageFromSync(data, remote.dataName)
+        } catch (e: Exception) {
+            if (imageLastHash == hash) imageLastHash = null
+            if (imageSelfWritten == hash) imageSelfWritten = null
+            imageSelfWrittenAt = 0L
+            FileLogger.w(TAG, "远端图片入库异常，已回滚去重状态", e)
+            return
+        }
         if (path == null) {
             // 落盘/入库失败：回滚去重状态，否则同内容下次会被误判为"已同步"
             if (imageLastHash == hash) imageLastHash = null

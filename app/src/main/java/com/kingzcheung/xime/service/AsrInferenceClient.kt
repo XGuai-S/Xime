@@ -124,10 +124,23 @@ class AsrInferenceClient(private val context: Context) {
         }
 
         override fun onBindingDied(name: ComponentName) {
-            service = null
-            bound = false
+            invalidateBindingAndUnbind()
             connectLatch.countDown()
             FileLogger.e(TAG, "AsrInferenceService binding died")
+        }
+    }
+
+    /** Binder 绑定永久失效时必须解除旧 ServiceConnection，避免失效连接继续持有客户端。 */
+    private fun invalidateBindingAndUnbind() {
+        service = null
+        bound = false
+        sessionId = 0L
+        asrCallbackStub.detach()
+        try {
+            context.unbindService(connection)
+        } catch (e: Exception) {
+            // onBindingDied 后系统可能已移除绑定，重复解绑属正常收尾路径
+            FileLogger.d(TAG, "unbind after binding death ignored: ${e.message}")
         }
     }
 

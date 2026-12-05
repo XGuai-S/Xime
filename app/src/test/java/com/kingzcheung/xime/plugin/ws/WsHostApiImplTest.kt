@@ -2,7 +2,9 @@ package com.kingzcheung.xime.plugin.ws
 
 import android.content.Context
 import com.kingzcheung.xime.plugin.core.js.ws.WsHostListener
+import okhttp3.Response
 import okhttp3.WebSocket
+import okio.ByteString.Companion.toByteString
 import okhttp3.WebSocketListener
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -68,6 +70,68 @@ class WsHostApiImplTest {
         assertNull("关闭后必须清空 socket，否则下次 connect 会复用死连接", socketOf(api))
         assertEquals("关闭后状态应为已关闭", 3, api.getState())
         verify(listener).onClose()
+    }
+
+    @Test
+    fun `旧连接 open text binary 不得交付到新监听器或更改状态`() {
+        val api = newApi()
+        val old = mock<WebSocket>()
+        val fresh = mock<WebSocket>()
+        val listener = mock<WsHostListener>()
+        setSocket(api, fresh)
+        setListener(api, listener)
+        val state = api.getState()
+        val callbacks = wsListenerOf(api)
+
+        callbacks.onOpen(old, mock<Response>())
+        callbacks.onMessage(old, "stale")
+        callbacks.onMessage(old, byteArrayOf(1, 2).toByteString())
+
+        assertSame(fresh, socketOf(api))
+        assertEquals("旧 open 不得将新连接提前置为 open", state, api.getState())
+        verifyNoInteractions(listener)
+    }
+
+    @Test
+    fun `当前连接 open text binary 仍交付自己的监听器`() {
+        val api = newApi()
+        val socket = mock<WebSocket>()
+        val listener = mock<WsHostListener>()
+        setSocket(api, socket)
+        setListener(api, listener)
+        val callbacks = wsListenerOf(api)
+
+        callbacks.onOpen(socket, mock<Response>())
+        callbacks.onMessage(socket, "current")
+        callbacks.onMessage(socket, byteArrayOf(1, 2).toByteString())
+
+        assertEquals(2, api.getState())
+        verify(listener).onOpen()
+        verify(listener).onMessage("current")
+        verify(listener).onBinary(org.mockito.kotlin.argThat { contentEquals(byteArrayOf(1, 2)) })
+    }
+
+    @Test
+    fun `markClosed 原子捕获终态监听器并且后续替换不改变归属`() {
+        val api = newApi()
+        val old = mock<WebSocket>()
+        val oldListener = mock<WsHostListener>()
+        val freshListener = mock<WsHostListener>()
+        setSocket(api, old)
+        setListener(api, oldListener)
+        val markClosed = WsHostApiImpl::class.java.getDeclaredMethod("markClosed", WebSocket::class.java)
+            .apply { isAccessible = true }
+
+        val target = markClosed.invoke(api, old) as WsHostListener
+        setSocket(api, mock())
+        setListener(api, freshListener)
+        target.onClose()
+        target.onError("old failure")
+
+        assertSame("终态必须持有旧监听器而不是解锁后再读共享字段", oldListener, target)
+        verify(oldListener).onClose()
+        verify(oldListener).onError("old failure")
+        verifyNoInteractions(freshListener)
     }
 
     @Test

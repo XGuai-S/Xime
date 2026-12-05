@@ -14,7 +14,7 @@ use crate::manifest::Manifest;
 
 /// 单个插件的构建结果。
 pub struct BuildOutcome {
-    /// 产物目录（含 main.js + manifest.json + resources/）
+    /// 产物目录（含 manifest.entry + manifest.json + resources/）
     pub out_dir: PathBuf,
     pub manifest: Manifest,
 }
@@ -25,7 +25,7 @@ const SOURCE_ENTRY: &str = "main.ts";
 /// 插件测试入口（TS）：仅测试用，不进 xipk 产物。
 pub const TEST_ENTRY: &str = "main.test.ts";
 
-/// 构建单个插件：`<plugin_dir>/main.ts` → `<out_root>/<plugin_name>/main.js`，
+/// 构建单个插件：`<plugin_dir>/main.ts` → `<out_root>/<plugin_name>/<manifest.entry>`，
 /// 并复制 manifest.json 与 resources/（xipk 打包与测试加载均基于该产物目录）。
 pub async fn build_plugin(plugin_dir: &Path, out_root: &Path, minify: bool) -> anyhow::Result<BuildOutcome> {
     let plugin_dir = strip_unc_prefix(
@@ -63,7 +63,7 @@ pub async fn build_plugin(plugin_dir: &Path, out_root: &Path, minify: bool) -> a
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| anyhow::anyhow!("创建产物目录失败 {}: {e}", out_dir.display()))?;
 
-    bundle_ts(&plugin_dir, &out_dir, minify).await?;
+    bundle_ts(&plugin_dir, &out_dir, &manifest.entry, minify).await?;
 
     // manifest.json 原样复制（宿主用宽松 JSON 解析，保留注释）
     std::fs::copy(Manifest::path_in(&plugin_dir), out_dir.join("manifest.json"))
@@ -186,12 +186,17 @@ pub async fn build_all(plugins_root: &Path, out_root: &Path, minify: bool) -> an
 /// 输出形态 `var plugin = (function () { ... })();`——QuickJS 脚本模式下
 /// 等价于 `globalThis.plugin`，与宿主契约（入口脚本定义全局对象 plugin）一致。
 /// 插件源码因此可以写成标准 TS 模块（`export default {...} satisfies XimePlugin`）。
-async fn bundle_ts(plugin_dir: &Path, out_dir: &Path, minify: bool) -> anyhow::Result<()> {
+async fn bundle_ts(
+    plugin_dir: &Path,
+    out_dir: &Path,
+    output_entry: &str,
+    minify: bool,
+) -> anyhow::Result<()> {
     bundle_entry(
         plugin_dir,
         out_dir,
         SOURCE_ENTRY,
-        "main",
+        output_entry,
         "plugin",
         minify,
         Some(DEFINE_PLUGIN_SHIM),
@@ -200,8 +205,8 @@ async fn bundle_ts(plugin_dir: &Path, out_dir: &Path, minify: bool) -> anyhow::R
     .await
 }
 
-/// 打包测试入口：`<plugin_dir>/main.test.ts` → `<out_dir>/test.js`（IIFE，副作用执行；
-/// 全局 test/assert 由测试环境注入，源码无需 import/export）。
+/// 打包测试入口到独立目录，避免覆盖名为 test.js 的插件入口。
+/// IIFE 副作用执行；全局 test/assert 由测试环境注入，源码无需 import/export。
 pub async fn bundle_test_js(plugin_dir: &Path, out_dir: &Path) -> anyhow::Result<PathBuf> {
     // rolldown 的 cwd/input 需可解析路径：与 build_plugin 一致先规范化
     let plugin_dir = strip_unc_prefix(
@@ -213,18 +218,19 @@ pub async fn bundle_test_js(plugin_dir: &Path, out_dir: &Path) -> anyhow::Result
     if !entry.is_file() {
         anyhow::bail!("测试入口不存在: {}", entry.display());
     }
+    let test_dir = out_dir.join(".xipm-test");
     bundle_entry(
         &plugin_dir,
-        out_dir,
+        &test_dir,
         TEST_ENTRY,
-        "test",
+        "test.js",
         "test",
         false,
         None,
         OutputExports::None,
     )
     .await?;
-    Ok(out_dir.join("test.js"))
+    Ok(test_dir.join("test.js"))
 }
 
 /// 通用 rolldown 打包：TS 模块（多文件相对 import 内联）→ IIFE 单文件。
@@ -253,6 +259,7 @@ async fn bundle_entry(
         minify: Some(RawMinifyOptions::Bool(minify)),
         banner: Some(AddonOutputOption::String(banner.map(|s| s.to_string()))),
         dir: Some(out_dir.to_string_lossy().into_owned()),
+        entry_filenames: Some(file_name.to_string().into()),
         platform: Some(Platform::Browser),
         ..Default::default()
     })
@@ -263,9 +270,9 @@ async fn bundle_entry(
         .await
         .map_err(|e| anyhow::anyhow!("TS 编译失败: {e:?}"))?;
 
-    let out = out_dir.join(format!("{file_name}.js"));
+    let out = out_dir.join(file_name);
     if !out.is_file() {
-        anyhow::bail!("编译未生成 {file_name}.js：{}", out.display());
+        anyhow::bail!("编译未生成 {file_name}：{}", out.display());
     }
     Ok(())
 }
@@ -375,6 +382,43 @@ mod tests {
         assert!(out_root.join("writer/main.js").is_file());
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn invalid_entry_keeps_previous_output_and_source() {
+        let root = temp_dir("entry-conflict");
+        let source = root.join("plugins/writer");
+        write_min_plugin(&source, "1.0.0");
+        let original_source = std::fs::read(source.join("main.ts")).unwrap();
+        let out_root = root.join("out");
+        let out_dir = out_root.join("writer");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("manifest.json"), "old manifest").unwrap();
+        std::fs::write(out_dir.join("keep.js"), "old entry").unwrap();
+        for entry in [".", "manifest.json", "MANIFEST.JSON", "resources", "Resources",
+            "main.ts", "MAIN.TS", "main.test.ts", ".xipm-test", ".XIPM-TEST", "../evil.js"]
+        {
+            std::fs::write(
+                source.join("manifest.json"),
+                format!(r#"{{ "id": "writer", "entry": "{entry}" }}"#),
+            ).unwrap();
+            let error = build_plugin(&source, &out_root, false).await.err().unwrap();
+            assert!(error.to_string().contains("入口"), "{entry}: {error}");
+            assert_eq!(std::fs::read_to_string(out_dir.join("manifest.json")).unwrap(), "old manifest");
+            assert_eq!(std::fs::read_to_string(out_dir.join("keep.js")).unwrap(), "old entry");
+            assert_eq!(std::fs::read(source.join("main.ts")).unwrap(), original_source);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn custom_entry_alone_does_not_mark_output_replaceable() {
+        let root = temp_dir("entry-marker");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("custom.js"), "keep").unwrap();
+        assert!(ensure_replaceable_output(&root).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("custom.js")).unwrap(), "keep");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// M11：resources 内符号链接被跟随复制 → 必须报错。

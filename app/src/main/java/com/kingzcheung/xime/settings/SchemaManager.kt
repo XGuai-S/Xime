@@ -114,6 +114,13 @@ object SchemaManager {
     fun ensureSchemeLayout(context: Context, rimeDir: File = getRimeDir(context)) {
         if (!rimeDir.isDirectory) return
         try {
+            // 0) 清理历史残留的方案临时目录 schemes.tmp / schemes.old。
+            //    它们是可见目录迁移失败/回滚遗留的中间态。若不先删，会被 resolveOwnership /
+            //    RimeUserFileSync 当成真实方案目录，反复套娃（schemes.tmp/<方案>/schemes.tmp/…），
+            //    既堆空间又每轮读它失败。必须早于任何迁移/归属扫描。
+            runCatching { purgeStaleSchemeTempDirs(rimeDir) }
+                .onFailure { FileLogger.w(TAG, "清理方案临时目录失败", it) }
+
             // 0) 内置方案缺失时从 assets 补齐。
             //
             // 这是"保险"，不是常规路径：历史上 3.4.30 的「删除未启用方案文件夹」逻辑
@@ -173,6 +180,31 @@ object SchemaManager {
         } catch (e: Exception) {
             FileLogger.w(TAG, "方案目录布局整理失败（退回平铺，不影响输入）", e)
         }
+    }
+
+    /**
+     * 删除 rime 目录下的 `schemes.tmp` / `schemes.old` 残留（可见目录迁移的中间态）。
+     *
+     * 它们不是真实方案目录，只是原子替换 old backup / staging。迁移失败/回滚时可能残留，
+     * 若放任存在会被当成方案目录反复同步、迁移，形成 `schemes.tmp/<方案>/schemes.tmp/…`
+     * 的递归套娃（真机实测堆到 30MB 并导致每轮同步读取失败）。幂等。
+     *
+     * @return 实际删除的目录数
+     */
+    internal fun purgeStaleSchemeTempDirs(rimeDir: File): Int {
+        val schemesName = SchemaLayout.SCHEMES_DIR
+        var removed = 0
+        for (name in listOf("$schemesName.tmp", "$schemesName.old")) {
+            val dir = File(rimeDir, name)
+            if (!dir.exists()) continue
+            if (runCatching { dir.deleteRecursively() }.getOrDefault(false)) {
+                removed++
+                FileLogger.i(TAG, "清理残留方案临时目录：$name（${dir.absolutePath}）")
+            } else {
+                FileLogger.w(TAG, "清理残留方案临时目录失败：$name")
+            }
+        }
+        return removed
     }
 
     /**
@@ -270,6 +302,10 @@ object SchemaManager {
         var failed = 0
         privSchemes.walkTopDown().filter { it.isFile }.forEach { src ->
             val rel = src.relativeTo(privSchemes).path
+            // 防御：绝不把临时目录（schemes.tmp/.old）的内容再搬一遍，否则会套娃。
+            if (rel.replace('\\', '/').split('/').any { it == "${SchemaLayout.SCHEMES_DIR}.tmp" || it == "${SchemaLayout.SCHEMES_DIR}.old" }) {
+                return@forEach
+            }
             val target = File(staging, rel)
             target.parentFile?.mkdirs()
             if (runCatching { src.copyTo(target, overwrite = true) }.isSuccess) copied++ else failed++
@@ -367,7 +403,9 @@ object SchemaManager {
             files.forEach { top ->
                 val rel = top.relativeTo(rimeDir).path
                 val target = File(dir, rel)
-                if (target.isFile && target.length() == top.length()) return@forEach
+                // 只比长度会把「同长度不同内容」误当成已迁移，方案更新后归档副本不刷新，
+                // 后续镜像回顶层又覆盖成旧内容。与 SchemaLayout.ensureLinked 同口径逐字节比较。
+                if (target.isFile && SchemaLayout.sameContent(target, top)) return@forEach
                 target.parentFile?.mkdirs()
                 runCatching {
                     java.nio.file.Files.createLink(target.toPath(), top.toPath())
@@ -718,6 +756,10 @@ object SchemaManager {
                     file.delete()
                     allOk = false
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // 用户离开页面/进程回收导致的取消不是「包损坏」：保留已下载的包，
+                // 下次进入无需重新下载。异常继续向上传播，交给调用方处理。
+                throw e
             } catch (e: Exception) {
                 FileLogger.e(TAG, "installFromMarketToRime: error processing ${file.name} for $schemeId, deleting", e)
                 file.delete()

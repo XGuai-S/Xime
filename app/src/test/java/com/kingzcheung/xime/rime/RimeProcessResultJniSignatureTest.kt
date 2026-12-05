@@ -1,11 +1,12 @@
 package com.kingzcheung.xime.rime
 
+import com.kingzcheung.xime.RepoFiles
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 /**
- * 守住 `RimeProcessResult` 的 JVM 构造签名。
+ * 守住 Rime JNI 数据对象的 JVM 构造签名。
  *
  * **为什么必须有这条测试**：`app/src/main/jni/librime_jni/rime_jni.cc` 里用
  * `GetMethodID(cls, "<init>", "(ZLjava/lang/String;...II)V")` 拿的是**写死的**签名。
@@ -15,15 +16,14 @@ import org.junit.Test
  * 用户侧表现就是「一打字就闪退」。
  *
  * 3.11.37 因为给这个类加了一个 `stale: Boolean` 字段真实崩过一次（连续 5 次 SIGABRT）。
- * 这条测试把 C++ 里的签名抄一份下来做对账，以后谁再动字段会直接红。
+ * 这条测试实时解析 C++ 源码中的签名，并与 Kotlin 反射得到的构造签名对账；任一侧单独漂移都会直接失败。
  */
 class RimeProcessResultJniSignatureTest {
 
-    /** 与 rime_jni.cc 中 gRimeProcessResultCtor 的 GetMethodID 字面量保持逐字一致。 */
-    private val expectedJniSignature =
-        "(ZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;" +
-            "[Lcom/kingzcheung/xime/rime/RimeCandidate;ZZZ" +
-            "Ljava/lang/String;Ljava/lang/String;II)V"
+    /** 本测试直接读取 native 源码，避免 Kotlin/测试副本同时正确但 C++ 已漂移。 */
+    private val nativeSource by lazy {
+        RepoFiles.file("src/main/jni/librime_jni/rime_jni.cc").readText()
+    }
 
     private fun descriptorOf(type: Class<*>): String = when {
         type == java.lang.Boolean.TYPE -> "Z"
@@ -38,6 +38,21 @@ class RimeProcessResultJniSignatureTest {
         else -> "L" + type.name.replace('.', '/') + ";"
     }
 
+    private fun nativeConstructorSignature(classField: String, ctorField: String): String {
+        val pattern = Regex(
+            """(?s)${Regex.escape(ctorField)}\s*=\s*env->GetMethodID\s*\(\s*${Regex.escape(classField)}\s*,\s*"<init>"\s*,\s*"([^"]+)"\s*\)"""
+        )
+        return pattern.find(nativeSource)?.groupValues?.get(1)
+            ?: throw AssertionError("rime_jni.cc 中找不到 $ctorField 的 GetMethodID 签名")
+    }
+
+    private fun kotlinConstructorSignature(type: Class<*>, parameterCount: Int): String {
+        val constructor = type.constructors.firstOrNull { it.parameterCount == parameterCount }
+            ?: throw AssertionError("${type.simpleName} 缺少 $parameterCount 参构造器")
+        val parameters = constructor.parameterTypes.joinToString("") { descriptorOf(it) }
+        return "($parameters)V"
+    }
+
     @Test
     fun `构造签名必须与 JNI 硬编码签名一致`() {
         val ctor = RimeProcessResult::class.java.constructors
@@ -49,7 +64,7 @@ class RimeProcessResultJniSignatureTest {
         val actual = ctor!!.parameterTypes.joinToString("") { descriptorOf(it) }
         assertEquals(
             "RimeProcessResult 构造签名与 rime_jni.cc 不一致 —— 不改 C++ 就会 SIGABRT 闪退",
-            expectedJniSignature,
+            nativeConstructorSignature("gRimeProcessResultClass", "gRimeProcessResultCtor"),
             "($actual)V",
         )
     }
@@ -62,8 +77,18 @@ class RimeProcessResultJniSignatureTest {
         val actual = ctor!!.parameterTypes.joinToString("") { descriptorOf(it) }
         assertEquals(
             "RimeCandidate 构造签名与 rime_jni.cc 不一致",
-            "(Ljava/lang/String;Ljava/lang/String;)V",
+            nativeConstructorSignature("gRimeCandidateClass", "gRimeCandidateCtor"),
             "($actual)V",
         )
+    }
+
+    @Test
+    fun `composition 类签名同样受 JNI 约束`() {
+        val kotlinSignature = kotlinConstructorSignature(RimeComposition::class.java, 9)
+        val nativeSignature = nativeConstructorSignature(
+            "gRimeCompositionClass",
+            "gRimeCompositionCtor",
+        )
+        assertEquals("RimeComposition 构造签名与 rime_jni.cc 不一致", nativeSignature, kotlinSignature)
     }
 }

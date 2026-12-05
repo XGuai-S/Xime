@@ -40,6 +40,25 @@ class JsWebdavClipboardSyncPluginTest {
         val requestBodyBytes = mutableListOf<ByteArray?>()
         val responseQueue = ArrayDeque<HttpResponse>()
         var lastErrorMsg: String? = null
+        lateinit var blobs: ClipboardBlobTestStore
+        val downloads = mutableListOf<String>()
+        var reportedDownloadSize: Long? = null
+
+        override fun download(
+            method: String, url: String, headers: Map<String, String>, timeoutMillis: Int?
+        ): HttpResponse? {
+            downloads += url
+            val response = request(method, url, headers, null, timeoutMillis) ?: return null
+            if (response.status !in 200..299) return response
+            val id = blobs.put("com.kingzcheung.xime.plugin.webdav_clipboard_sync", response.body)
+            return response.copy(body = ByteArray(0), blobId = id,
+                size = reportedDownloadSize ?: response.body.size.toLong())
+        }
+
+        override fun releaseBlob(blobId: String): Boolean {
+            if (blobs.resolve("com.kingzcheung.xime.plugin.webdav_clipboard_sync", blobId) != null) blobs.release(blobId)
+            return true
+        }
 
         override fun request(
             method: String,
@@ -102,6 +121,7 @@ class JsWebdavClipboardSyncPluginTest {
     }
 
     private fun newAdapter(store: PluginConfigStore, http: MockHttpHostApi): JsClipboardSyncPluginAdapter {
+        http.blobs = ClipboardBlobTestStore(tmp.newFolder())
         val dir = writePlugin()
         val runtime = JsScriptRuntime(
             "js-webdav-clipboard-sync",
@@ -119,7 +139,7 @@ class JsWebdavClipboardSyncPluginTest {
             path = File(dir, "main.js").absolutePath, type = "clipboard_sync"
         )
         return JsClipboardSyncPluginAdapter(
-            runtime, PluginContext(application = Application(), pluginInfo = info, configStore = store)
+            runtime, PluginContext(application = Application(), pluginInfo = info, configStore = store), http.blobs
         )
     }
 
@@ -404,6 +424,71 @@ class JsWebdavClipboardSyncPluginTest {
     // ============================================================
 
     private fun imageBytes() = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 1, 2, 3, 4)
+
+    private fun enqueueImage(http: MockHttpHostApi, bytes: ByteArray) {
+        // 保留旧远端的任意安全文件名，元数据大小不作为附件读取依据。
+        val metadata = """{"type":"image","hash":"","has_data":true,"data_name":"legacy.png","size":1}"""
+        http.responseQueue.addLast(HttpResponse(200, mapOf("ETag" to "new-image"), metadata.toByteArray()))
+        http.responseQueue.addLast(HttpResponse(200, body = bytes))
+    }
+
+    private fun assertLargeDownload(size: Int) {
+        val config = InMemoryConfigStore().apply { set("davUrl", "https://dav.example.com/dav/") }
+        val http = MockHttpHostApi()
+        val bytes = ByteArray(size) { (it % 251).toByte() }
+        enqueueImage(http, bytes)
+        val adapter = newAdapter(config, http)
+        try {
+            val result = runBlocking { adapter.pull() }!!
+            assertTrue(result.data!!.contentEquals(bytes))
+            assertEquals(size.toLong(), result.size)
+            assertEquals(ClipboardProfile.sha256Hex(bytes), result.hash)
+            assertEquals("legacy.png", result.dataName)
+            assertEquals(listOf("https://dav.example.com/dav/clipboard/blobs/legacy.png"), http.downloads)
+            assertEquals(1, http.blobs.releaseCalls.size)
+            assertEquals(0, http.blobs.releaseAllCalls)
+            assertEquals("new-image", config.get("lastEtag"))
+        } finally { adapter.onUnload() }
+    }
+
+    @Test fun `9MiB attachment traverses real bundle and adapter`() = assertLargeDownload(9 * 1024 * 1024)
+    @Test fun `20MiB attachment traverses real bundle and adapter`() = assertLargeDownload(20 * 1024 * 1024)
+
+    @Test fun `empty or over 20MiB download releases and preserves etag for next pull`() {
+        for (size in listOf(0, 20 * 1024 * 1024 + 1)) {
+            val config = InMemoryConfigStore().apply {
+                set("davUrl", "https://dav.example.com/dav/"); set("lastEtag", "old-image")
+            }
+            val http = MockHttpHostApi()
+            enqueueImage(http, ByteArray(size))
+            enqueueImage(http, imageBytes())
+            val adapter = newAdapter(config, http)
+            try {
+                assertNull(runBlocking { adapter.pull() })
+                assertEquals("old-image", config.get("lastEtag"))
+                assertEquals(1, http.blobs.releaseCalls.size)
+                assertNotNull(runBlocking { adapter.pull() })
+                assertEquals("old-image", http.requests[2].third["If-None-Match"])
+                assertEquals(2, http.blobs.releaseCalls.size)
+            } finally { adapter.onUnload() }
+        }
+    }
+
+    @Test fun `adapter rejects underestimated file and onPullError allows next pull`() {
+        val config = InMemoryConfigStore().apply { set("davUrl", "https://dav.example.com/dav/") }
+        val http = MockHttpHostApi().apply { reportedDownloadSize = 1 }
+        enqueueImage(http, ByteArray(20 * 1024 * 1024 + 1))
+        enqueueImage(http, imageBytes())
+        val adapter = newAdapter(config, http)
+        try {
+            assertNull(runBlocking { adapter.pull() })
+            assertNull("adapter 拒绝后必须失效新 ETag", config.get("lastEtag"))
+            assertEquals(1, http.blobs.releaseCalls.size)
+            assertNotNull(runBlocking { adapter.pull() })
+            assertNull(http.requests[2].third["If-None-Match"])
+            assertEquals(2, http.blobs.releaseCalls.size)
+        } finally { adapter.onUnload() }
+    }
 
     @Test
     fun `push image uploads blob first then metadata json`() {

@@ -46,7 +46,10 @@ class PluginNetworkResourceGuardTest {
     @Test
     fun `会话结束归还全局预算`() {
         assertTrue("必须有统一释放方法", "private fun releaseSession(session: Session)" in sse)
-        assertTrue("按 id 释放也必须归还", "private fun releaseSessionById(id: Int): Session?" in sse)
+        val releaseByIdStart = sse.indexOf("private fun releaseSessionById(id: Int)")
+        assertTrue("必须有按 id 释放入口", releaseByIdStart >= 0)
+        val releaseById = sse.substring(releaseByIdStart).substringBefore("\n    private class Session")
+        assertTrue("按 id 释放也必须归还", "releaseSession(session)" in releaseById)
         // 终态回调不得再直接 sessions.remove 绕过归还
         val onClosed = sse.substring(sse.indexOf("override fun onClosed("))
             .substringBefore("override fun onFailure(")

@@ -52,8 +52,8 @@ open class JsPluginAdapter(
             protocolWarn("未知设置动作 '$action'（插件未导出该方法）")
             return "未知操作: $action"
         }
-        val result = runtime.callAsync(action)
-        val v = JsScriptRuntime.jsToKotlin(result)
+        val result = runtime.callAsyncResult(action) ?: return "操作执行失败"
+        val v = JsScriptRuntime.jsToKotlin(result.value)
         val msg = when (v) {
             null -> null
             is Map<*, *> -> v["message"]?.toString()
@@ -63,7 +63,13 @@ open class JsPluginAdapter(
     }
 
     override fun getOptions(key: String): List<String>? {
-        val result = runtime.call(JsPluginContract.PATH_SETTINGS_OPTIONS, key)
+        // 与 getSettingsSchema 同口径：组合期/设置页读取不能因插件慢就中毒或长时间卡顿。
+        val result = runtime.callWithTimeout(
+            JsPluginContract.PATH_SETTINGS_OPTIONS,
+            SCHEMA_TIMEOUT_MS,
+            poisonOnTimeout = false,
+            key,
+        )
         val list = JsScriptRuntime.jsToKotlin(result) as? List<*>
             ?: return null
         return list.mapNotNull { it?.toString() }
@@ -117,7 +123,12 @@ open class JsPluginAdapter(
     }
 
     override fun getIcon(): PluginIcon? {
-        val result = runtime.call(JsPluginContract.PATH_EMOJI_ICON)
+        // 图标由设置页 IO 组装时读取，同样不能因插件慢而中毒（与 schema/options 同口径）。
+        val result = runtime.callWithTimeout(
+            JsPluginContract.PATH_EMOJI_ICON,
+            SCHEMA_TIMEOUT_MS,
+            poisonOnTimeout = false,
+        )
         val map = JsScriptRuntime.jsToKotlin(result) as? Map<*, *> ?: return null
         val text = map["text"]?.toString()?.takeIf { it.isNotBlank() }
         if (text != null) return PluginIcon(text = text)

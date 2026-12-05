@@ -300,6 +300,11 @@ class VolcengineSaucAsrClient(
                     finalDeferred.await()
                 }
                 Result.success(finalTranscript)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // 外部取消（用户中断/切框）必须原样透传：不能把残句当成功结果上屏。
+                // 与 DashScopeStreamingAsrClient 的处理保持一致。
+                runCatching { cancel() }
+                throw e
             } catch (e: Throwable) {
                 // Note: In `bigmodel_async`, if the trailing 200ms after user finished speaking was pure silence,
                 // the server may not emit a new changed-text packet before timeout — salvage `latestServerText`!

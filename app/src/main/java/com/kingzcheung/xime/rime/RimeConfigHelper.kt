@@ -321,6 +321,10 @@ object RimeConfigHelper {
             return true
         }
 
+        // 哈希只覆盖「用户可见、会影响编译结果」的配置（user.yaml / word_freq /
+        // auto_word 等运行期派生态已排除），因此不一致就代表确实需要重新部署。
+        // 不要在这里放宽成「产物完整即视为已部署」：XimeInputMethodService 用同一
+        // 判据决定是否触发部署，放宽会让用户改完配置后永远不生效。
         if (currentHash != storedHash) {
             return false
         }
@@ -343,6 +347,13 @@ object RimeConfigHelper {
 
     /** 造词固定词库：运行期高频变化 + 不参与部署（候选由内存表合并），同 word_freq 排除。 */
     private const val AUTO_WORD_DICT_FILE = "auto_word.dict.yaml"
+
+    /**
+     * librime 运行时状态文件：部署与每次切方案/选词都会重写
+     * （last_build_time / previously_selected_schema / schema_access_time）。
+     * 不参与部署 hash，否则「部署后哈希立刻漂移」会被误判为尚未部署。
+     */
+    private const val USER_YAML_FILE = "user.yaml"
 
     private fun computeDeploymentHash(context: Context): String {
         val rimeDir = File(context.filesDir, "rime")
@@ -409,9 +420,16 @@ object RimeConfigHelper {
         // 其余顶层配置（symbols.yaml / punctuation.yaml / preset.yaml / key_bindings.yaml、
         // essay.txt 等）与 lua/ 目录脚本也要计入：改了这些若 hash 不变，
         // 会走「hash 一致 + 产物完整」捷径跳过部署，表现为「部署了但没生效」。
+        //
+        // ⚠️ user.yaml 必须排除：librime 在部署与每次切方案/选词时都会写它
+        // （last_build_time / previously_selected_schema / schema_access_time），
+        // 属于运行期高频变化的派生文件。计入 hash 会让「部署后立刻再算一次」
+        // 必然失配 —— 用户症状：引导页选完方案、设置页部署成功，返回点「下一步」
+        // 仍提示「尚未部署」，因为 storeDeploymentHash 记录后 librime 又改了 user.yaml。
         rimeDir.listFiles()
             ?.filter { it.isFile && (it.name.endsWith(".yaml") || it.name.endsWith(".txt")) }
             ?.filter { it.name != "default.yaml" && it.name != "default.custom.yaml" }
+            ?.filter { it.name != USER_YAML_FILE }
             ?.filter { !it.name.endsWith(".dict.yaml") }
             ?.sortedBy { it.name }
             ?.forEach { cfg ->
@@ -629,7 +647,18 @@ object RimeConfigHelper {
                     // 一律排除出默认覆盖范围
                     if (fileName.endsWith(".custom.yaml")) continue
                     if (!isEnabledAsset(fileName)) continue
-                    if (!childTarget.exists() || !assetContentEquals(context, "$ASSETS_RIME_DIR/$childAsset", childTarget)) {
+                    val needsCopy = if (fileName == "default.yaml" && childTarget.exists()) {
+                        // default.yaml 的 schema_list 由 app 运行时按用户启用方案写入
+                        // （applyEnabledSchemasToDefaultYaml）。若这里按 assets 原样覆盖，
+                        // app 又写回用户 schema_list → 每次开机该文件都变 → 部署 hash
+                        // 反复失配 → 每次开机都跑增量部署（用户反馈「开机要等一会才能打字」）。
+                        // 因此忽略 schema_list 差异：仅当其它配置真变了才覆盖。
+                        !defaultYamlEquivalentIgnoringSchemaList(context, "$ASSETS_RIME_DIR/$childAsset", childTarget)
+                    } else {
+                        !childTarget.exists() ||
+                            !assetContentEquals(context, "$ASSETS_RIME_DIR/$childAsset", childTarget)
+                    }
+                    if (needsCopy) {
                         copyAssetFile(context, "$ASSETS_RIME_DIR/$childAsset", childTarget)
                         updated++
                     }
@@ -652,6 +681,52 @@ object RimeConfigHelper {
         }.getOrDefault(emptySet())
         cachedBuiltinIds = ids
         return ids
+    }
+
+    /**
+     * default.yaml 的 assets 版与本地版在**忽略 schema_list 段**后是否等价。
+     *
+     * schema_list 由 app 按用户启用方案动态写入（applyEnabledSchemasToDefaultYaml），
+     * 与 assets 的默认 schema_list 必然不同。若按原样比对，会在每次开机把用户
+     * default.yaml 覆盖回 assets 版、app 又写回用户版 → 文件反复变化 → 部署 hash
+     * 失配 → 每次开机重复增量部署。这里剥离 schema_list 段与空行后再比对，只有
+     * 其它配置真变（如上游新增 default 键）才触发覆盖。
+     */
+    private fun defaultYamlEquivalentIgnoringSchemaList(
+        context: Context,
+        assetPath: String,
+        target: File,
+    ): Boolean {
+        return try {
+            val assetText = context.assets.open(assetPath).bufferedReader().use { it.readText() }
+            normalizeDefaultYamlForCompare(assetText) == normalizeDefaultYamlForCompare(target.readText())
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    /**
+     * 将 default.yaml 文本归一化为「忽略 schema_list 段与空行」的可见行列表，供比对。
+     * 见 [defaultYamlEquivalentIgnoringSchemaList]。
+     */
+    internal fun normalizeDefaultYamlForCompare(text: String): List<String> {
+        val out = ArrayList<String>()
+        var inSchemaList = false
+        for (raw in text.lines()) {
+            val line = raw.trimEnd('\r')
+            if (!inSchemaList && line.startsWith("schema_list:")) {
+                inSchemaList = true
+                continue
+            }
+            if (inSchemaList) {
+                // schema_list 段：缩进的明细行与空行都跳过；遇到新的顶层 key 结束
+                if (line.isBlank() || line.startsWith(" ") || line.startsWith("\t")) continue
+                inSchemaList = false
+            }
+            if (line.isBlank()) continue
+            out.add(line)
+        }
+        return out
     }
 
     /** assets 文件与本地文件内容逐块比对（流式，避免大词典整读进内存）。 */
@@ -702,16 +777,10 @@ object RimeConfigHelper {
                         copiedAny = true
                     }
                 } else if (fileName.endsWith(".yaml") || fileName.endsWith(".lua")) {
-                    val needsCopy = try {
-                        if (targetFile.exists()) {
-                            val fd = context.assets.openFd(fullAssetPath)
-                            val sameSize = targetFile.length() == fd.length
-                            fd.close()
-                            !sameSize
-                        } else true
-                    } catch (_: Exception) {
-                        true
-                    }
+                    // 不能只比长度：资产更新后长度恰好相同的文件会被跳过，
+                    // 用户侧长期停留在旧配置。与 updateBuiltinAssets 同口径做内容比对。
+                    val needsCopy = !targetFile.exists() ||
+                        !assetContentEquals(context, fullAssetPath, targetFile)
                     if (needsCopy) {
                         copyAssetFile(context, fullAssetPath, targetFile)
                         copiedAny = true

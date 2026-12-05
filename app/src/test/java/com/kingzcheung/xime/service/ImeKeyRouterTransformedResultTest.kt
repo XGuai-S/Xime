@@ -160,7 +160,7 @@ class ImeKeyRouterTransformedResultTest {
 
     @Test
     fun `callers carry original task generation through blocking engine calls`() {
-        val source = RepoFiles.mainKotlinSources.single { it.name == "ImeKeyRouter.kt" }.readText()
+        val source = RepoFiles.mainKotlinSources.single { it.name == "ImeKeyRouter.kt" }.readText().replace("\r\n", "\n")
         val calls = source.lineSequence().filter {
             it.trimStart().startsWith("sendTransformedResult(")
         }.toList()

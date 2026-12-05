@@ -544,6 +544,13 @@ class VoiceRecognitionHandler(
 
     private fun handleSpectrumUpdate(spectrum: FloatArray) {
         val smoothed = smoothedSpectrum
+        // 长度必须跟随实际输入：原实现假设恒为 16，长度变化时会 ArrayIndexOutOfBounds，
+        // 且该回调在主线程执行 → 直接崩溃（当前两侧恰好都是 16，属脆弱耦合）。
+        if (spectrum.size != smoothed.size) {
+            if (spectrum.isEmpty()) return
+            onSpectrumChanged(spectrum.copyOf())
+            return
+        }
         for (i in spectrum.indices) {
             smoothed[i] = smoothed[i] * 0.5f + spectrum[i] * 0.5f
         }

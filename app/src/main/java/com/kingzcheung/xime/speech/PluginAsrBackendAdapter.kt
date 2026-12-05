@@ -64,6 +64,12 @@ class PluginAsrBackendAdapter(
     }
 
     override fun release() {
+        // 先清空回调：释放后插件若仍回调，不能把陈旧结果投给已结束的会话。
+        // （AsrPlugin.setListener 不接受 null，故以清空回调代替解绑监听。）
+        resultCallback = null
+        partialResultCallback = null
+        stateCallback = null
+        errorCallback = null
         pluginBackend.release()
     }
 

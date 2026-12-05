@@ -2,6 +2,7 @@ package com.kingzcheung.xime.plugin.core.security.crash
 
 import android.app.Activity
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
@@ -25,11 +26,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
 import com.kingzcheung.xime.plugin.core.model.PluginCrashInfo
 import com.kingzcheung.xime.plugin.core.runtime.PluginManager
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class CrashActivity : ComponentActivity() {
 
@@ -59,21 +61,26 @@ class CrashActivity : ComponentActivity() {
     }
 
     private fun handleRestartApp(disablePlugin: Boolean) {
-        CoroutineScope(Dispatchers.IO).launch {
-            crashInfo?.culpritPluginId?.let { pluginId ->
-                if (disablePlugin) {
+        lifecycleScope.launch {
+            val pluginId = crashInfo?.culpritPluginId
+            if (disablePlugin && pluginId != null) {
+                val disabled = withContext(Dispatchers.IO) {
                     PluginManager.setPluginEnabled(pluginId, false)
                 }
+                if (!disabled) {
+                    Toast.makeText(this@CrashActivity, "禁用插件失败，请重试", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
             }
+
+            val packageManager = packageManager
+            val intent = packageManager.getLaunchIntentForPackage(packageName)
+            intent?.let {
+                it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                startActivity(it)
+            }
+            finishAffinity()
         }
-        
-        val packageManager = packageManager
-        val intent = packageManager.getLaunchIntentForPackage(packageName)
-        intent?.let {
-            it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
-            startActivity(it)
-        }
-        finishAffinity()
     }
 
     private fun createDefaultCrashInfo(): PluginCrashInfo {

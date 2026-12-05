@@ -13,7 +13,7 @@ use clap::{Args, Parser, Subcommand};
 /// Xime 输入法插件工具链：TS 编译 / xipk 打包 / 脚手架 / 校验。
 ///
 /// 插件源码为 TypeScript（main.ts + 可选 libs/*.ts 相对 import 内联），
-/// 编译产物为 IIFE 单文件 main.js（QuickJS 脚本模式直接执行，无顶层 import/export）。
+/// 编译产物为 IIFE 单文件（manifest.entry，默认 main.js）（QuickJS 脚本模式直接执行，无顶层 import/export）。
 #[derive(Parser)]
 #[command(name = "xipm", version, about, long_about = None)]
 struct Cli {
@@ -26,7 +26,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// 编译插件：main.ts（多文件 import 内联）→ IIFE 单文件 main.js
+    /// 编译插件：main.ts（多文件 import 内联）→ IIFE 单文件（manifest.entry，默认 main.js）
     Build(BuildArgs),
     /// 打包：编译 + 生成 <name>-<version>.xipk（可选拷贝到 app assets）
     Pack(PackArgs),
@@ -426,8 +426,8 @@ async fn run_check(args: CheckArgs) -> anyhow::Result<()> {
                 failed += plat_errors.len();
 
                 // 扩展点一致性校验（需编译产物；缺失则跳过并提示，先运行 xipm build）
-                match find_built_main_js(&dir, &args.out) {
-                    None => println!("  ! 未找到编译产物 main.js，跳过扩展点检查（先运行 xipm build）"),
+                match find_built_entry(&dir, &args.out, &manifest.entry) {
+                    None => println!("  ! 未找到编译产物 {}，跳过扩展点检查（先运行 xipm build）", manifest.entry),
                     Some(path) => {
                         let main_js = std::fs::read_to_string(&path)?;
                         let inspect = tokio::time::timeout(
@@ -464,8 +464,8 @@ async fn run_check(args: CheckArgs) -> anyhow::Result<()> {
                 }
 
                 // TS 源码存在性提示（非强制：纯 JS 插件可无 main.ts）
-                if !dir.join("main.ts").is_file() && !dir.join("main.js").is_file() {
-                    println!("  ! 缺少入口源码 main.ts（或 main.js）");
+                if !dir.join("main.ts").is_file() && !dir.join(&manifest.entry).is_file() {
+                    println!("  ! 缺少入口源码 main.ts（或 {}）", manifest.entry);
                     failed += 1;
                 }
             }
@@ -481,15 +481,16 @@ async fn run_check(args: CheckArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 定位插件的编译产物 main.js：插件目录直置（纯 JS 插件）优先，
+/// 定位清单声明的入口产物：插件目录直置（纯 JS 插件）优先，
 /// 其次 build 输出根下的同名目录（xipm build 的默认布局）。
-fn find_built_main_js(dir: &Path, out_root: &Path) -> Option<PathBuf> {
-    let direct = dir.join("main.js");
+fn find_built_entry(dir: &Path, out_root: &Path, entry: &str) -> Option<PathBuf> {
+    let direct = dir.join(entry);
     if direct.is_file() {
         return Some(direct);
     }
-    let name = dir.file_name()?;
-    let built = out_root.join(name).join("main.js");
+    let plugin_dir = dir.canonicalize().ok()?;
+    let name = plugin_dir.file_name()?;
+    let built = out_root.join(name).join(entry);
     if built.is_file() {
         return Some(built);
     }
@@ -551,6 +552,15 @@ async fn run_test(args: TestArgs) -> anyhow::Result<()> {
 }
 
 fn run_init(args: InitArgs) -> anyhow::Result<()> {
+    let package_name = args.name.trim_start_matches('-');
+    // 名称直接参与目录路径与 manifest id：先按插件 id 规则校验，
+    // 否则 `xipm init ../../evil` 会在 parent 之外建目录，或生成非法 id。
+    if !manifest::is_valid_plugin_id(package_name) {
+        anyhow::bail!(
+            "非法插件名: {}（仅允许字母/数字/下划线/连字符，点号分段，最长 64）",
+            args.name
+        );
+    }
     let target = args.parent.join(&args.name);
     if target.exists() {
         anyhow::bail!("目标目录已存在: {}", target.display());
@@ -558,7 +568,6 @@ fn run_init(args: InitArgs) -> anyhow::Result<()> {
     std::fs::create_dir_all(&target)?;
     std::fs::create_dir_all(target.join("resources"))?;
 
-    let package_name = args.name.trim_start_matches('-');
     let manifest_text = include_str!("../templates/manifest.json")
         .replace("{{PACKAGE}}", package_name)
         .replace("{{NAME}}", package_name)
@@ -581,6 +590,81 @@ fn run_init(args: InitArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn declared_entries_work_with_check_tests_and_smoke() {
+        let root = std::env::temp_dir().join(format!(
+            "xipm-entry-consumers-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let out_root = root.join("out");
+        for (index, entry) in ["custom-entry.js", "plugin", "test.js", "main.js"].iter().enumerate() {
+            let source = root.join(format!("plugin-{index}"));
+            std::fs::create_dir_all(&source).unwrap();
+            let manifest_text = format!(
+                "// preserve this comment\n{{\"id\":\"demo\",\"type\":\"tool\",\"entry\":\"{entry}\"}}\n"
+            );
+            std::fs::write(source.join("manifest.json"), &manifest_text).unwrap();
+            let source_text = "export default definePlugin({ marker: 'entry-ok', panel: { state() { return {}; } } });";
+            std::fs::write(source.join("main.ts"), source_text).unwrap();
+            std::fs::write(source.join("main.test.ts"),
+                "test('default export is global plugin', () => assert.equal(globalThis.plugin.marker, 'entry-ok'));"
+            ).unwrap();
+            let outcome = build::build_plugin(&source, &out_root, false).await.unwrap();
+            let entry_path = outcome.out_dir.join(entry);
+            let entry_bytes = std::fs::read(&entry_path).unwrap();
+            assert_eq!(std::fs::read_to_string(outcome.out_dir.join("manifest.json")).unwrap(), manifest_text);
+            if *entry != "main.js" {
+                assert!(!outcome.out_dir.join("main.js").exists());
+            }
+            let check_args = || CheckArgs {
+                dir: Some(source.clone()), all: false, plugins_dir: root.clone(), out: out_root.clone(),
+            };
+            run_check(check_args()).await.unwrap();
+            // 必须实际检查声明入口；跳过检查或误读固定 main.js 都不能通过此反例。
+            std::fs::write(&entry_path, "globalThis.plugin = { emoji: {} };").unwrap();
+            assert!(run_check(check_args()).await.is_err());
+            std::fs::write(&entry_path, &entry_bytes).unwrap();
+            let cases = test_engine::run_plugin_tests(&source, &outcome.out_dir, &outcome.manifest, false)
+                .await.unwrap().unwrap();
+            assert_eq!(test_engine::print_results(&cases), (1, 0));
+            assert!(outcome.out_dir.join(".xipm-test/test.js").is_file());
+            assert_eq!(std::fs::read(&entry_path).unwrap(), entry_bytes);
+            std::fs::remove_file(source.join("main.test.ts")).unwrap();
+            let smoke = test_engine::run_plugin_tests(&source, &outcome.out_dir, &outcome.manifest, true)
+                .await.unwrap().unwrap();
+            assert!(smoke.is_empty());
+            assert_eq!(std::fs::read_to_string(source.join("main.ts")).unwrap(), source_text);
+            build::build_plugin(&source, &out_root, false).await.unwrap();
+            assert!(entry_path.is_file(), "重复构建失败: {entry}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn declared_entry_lookup_preserves_direct_js_priority() {
+        let root = std::env::temp_dir().join(format!("xipm-entry-lookup-{}", std::process::id()));
+        let source = root.join("plugin");
+        let out_root = root.join("out");
+        let built = out_root.join("plugin");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(source.join("main.js"), "wrong entry").unwrap();
+        assert!(find_built_entry(&source, &out_root, "custom.js").is_none());
+        std::fs::write(built.join("custom.js"), "built").unwrap();
+        assert_eq!(find_built_entry(&source, &out_root, "custom.js"), Some(built.join("custom.js")));
+        std::fs::write(source.join("custom.js"), "direct").unwrap();
+        assert_eq!(find_built_entry(&source, &out_root, "custom.js"), Some(source.join("custom.js")));
+        // 不修改进程 cwd，直接验证零参数命令使用的 "." 路径。
+        let current_dir = std::env::current_dir().unwrap();
+        let current_output = out_root.join(current_dir.file_name().unwrap());
+        std::fs::create_dir_all(&current_output).unwrap();
+        let entry = format!("entry-lookup-{}.js", std::process::id());
+        std::fs::write(current_output.join(&entry), "cwd output").unwrap();
+        assert_eq!(find_built_entry(Path::new("."), &out_root, &entry), Some(current_output.join(&entry)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// 全局 `-s/--device`：子命令前后均可写（与 `adb -s` 一致），缺省为 None。
     #[test]

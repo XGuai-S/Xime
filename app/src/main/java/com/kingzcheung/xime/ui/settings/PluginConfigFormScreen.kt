@@ -137,7 +137,7 @@ fun PluginConfigFormScreen(
             // 只有用户能看到的输入类字段才参与
             if (field.type !in setOf(UiNodeType.TEXT, UiNodeType.TEXTAREA)) return@forEach
             val value = configStore.get(key) ?: return@forEach
-            NetworkPolicy.extractHttpHost(value)?.let { host ->
+            NetworkPolicy.extractHttpHostLenient(value)?.let { host ->
                 SettingsPreferences.authorizePluginHost(context, pluginId, host)
             }
         }
@@ -216,7 +216,7 @@ private fun UiNodeEditor(
     field: UiNode,
     configStore: PluginConfigStore,
     options: List<String>,
-    plugin: IPluginConfigurable
+    plugin: IPluginConfigurable,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()

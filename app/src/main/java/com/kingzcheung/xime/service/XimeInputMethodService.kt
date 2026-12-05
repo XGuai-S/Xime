@@ -1242,7 +1242,9 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                 // 词库快照合并（mergePendingSnapshots 是备份恢复的 pending 补偿入口）。
                 if (com.kingzcheung.xime.settings.SettingsPreferences.isPendingDictMerge(this@XimeInputMethodService)) {
                     serviceScope.launch(Dispatchers.IO) {
-                        val merged = com.kingzcheung.xime.settings.SyncManager.mergePendingSnapshots(applicationContext)
+                        val pendingAllow = com.kingzcheung.xime.settings.SyncManager.schemeDictFilter(
+                            applicationContext, java.io.File(applicationContext.filesDir, "rime"))
+                        val merged = com.kingzcheung.xime.settings.SyncManager.mergePendingSnapshots(applicationContext, pendingAllow)
                         if (merged.isSuccess) {
                             com.kingzcheung.xime.settings.SettingsPreferences.setPendingDictMerge(applicationContext, false)
                             Log.i(TAG, "initRimeEngine: pending 词库快照补偿合并完成")
@@ -1334,14 +1336,18 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                 // 交给按键队列串行执行：队列本就在 key-processing 线程，阻塞安全。
                 keyRouter.postRimeJob {
                     schemaController.applyPageSizeSetting(savedSchema)
+                    sessionController.invalidateSchemaNameRefresh()
                     rimeEngine.switchSchema(savedSchema)
+                    sessionController.updateSchemaName()
                 }
             }
             SchemaManager.isSchemaCompiled(this@XimeInputMethodService, savedSchema) -> {
                 Log.d(TAG, "initRimeEngine: Schema compiled but not in get_schema_list, switching anyway")
                 keyRouter.postRimeJob {
                     schemaController.applyPageSizeSetting(savedSchema)
+                    sessionController.invalidateSchemaNameRefresh()
                     rimeEngine.switchSchema(savedSchema)
+                    sessionController.updateSchemaName()
                 }
             }
             availableSchemas.isNotEmpty() -> {
@@ -1350,7 +1356,9 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                 Log.d(TAG, "initRimeEngine: savedSchema '$savedSchema' not available, falling back to '$fallbackSchema'")
                 keyRouter.postRimeJob {
                     schemaController.applyPageSizeSetting(fallbackSchema)
+                    sessionController.invalidateSchemaNameRefresh()
                     rimeEngine.switchSchema(fallbackSchema)
+                    sessionController.updateSchemaName()
                 }
                 SettingsPreferences.setCurrentSchema(this@XimeInputMethodService, fallbackSchema)
             }
@@ -1400,90 +1408,100 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
         keyRouter.postRimeJob { rimeEngine.setVerboseLogging(verboseForEngine) }
     }
 
-    // onStartInput 的方案恢复主块：引擎已初始化且不在部署时，按「手写方案 / savedSchema
-    // 可用 / 已编译 / 退回首可用」四档确定方案并切换，随后刷新方案名、恢复方案选项并刷新 UI。
-    // 部署进行中则跳过切换以避免主线程等 rimeLock（60MB 词库编译可达 30s+，会 ANR）。
-    private fun restoreSchemaOnStartInput(restarting: Boolean) {
-        // 部署/全量编译进行中：不执行 schema 切换（switchSchema 会等待 rimeLock，
-        // 60MB 词库编译可达 30s+，主线程等待会导致 ANR）。部署完成后
-        // initRimeEngine 的流程会自动切换到正确方案，这里只做 UI 状态恢复。
-        if (!rimeEngine.isMaintaining()) {
-            val savedSchema = SettingsPreferences.getCurrentSchema(this)
-            val currentSchema = rimeEngine.getCurrentSchema()
-            val availableSchemas = rimeEngine.getAvailableSchemas()
-            debugLog("onStartInput: saved=$savedSchema, current=$currentSchema, available=${availableSchemas.joinToString()}")
-                
-            val actualSchema: String
-            when {
-                isHandwritingSchema(savedSchema) -> {
-                    debugLog("onStartInput: saved schema is handwriting, checking model files")
-                    val modelOk = runCatching {
-                        val directory = com.kingzcheung.xime.model.ModelStorage.getModelDir(this, "ochwpro")
-                        com.kingzcheung.xime.model.ModelStorage.migrateLegacyForModel(this, "ochwpro")
-                        com.kingzcheung.xime.model.ModelPaths.child(directory, "ochwpro.onnx").isFile &&
-                            com.kingzcheung.xime.model.ModelPaths.child(directory, "char_index.json").isFile
-                    }.getOrDefault(false)
-                    if (!modelOk) {
-                        FileLogger.w(TAG, "Handwriting model not found, falling back to first available schema")
-                        android.widget.Toast.makeText(
-                            this, "请先下载手写模型", android.widget.Toast.LENGTH_LONG
-                        ).show()
-                        val fallbackSchema = if (availableSchemas.isNotEmpty()) {
-                            availableSchemas.first()
-                        } else {
-                            savedSchema
-                        }
-                        schemaController.applyPageSizeSetting(fallbackSchema)
-                        rimeEngine.switchSchema(fallbackSchema)
-                        SettingsPreferences.setCurrentSchema(this, fallbackSchema)
-                        actualSchema = fallbackSchema
-                    } else {
-                        debugLog("onStartInput: saved schema is handwriting, keeping handwriting mode")
-                        keyboardViewModel.switchMain(com.kingzcheung.xime.keyboard.MainType.HANDWRITING)
-                        // 手写模型按"用键盘时加载"管理：不在此加载/重载，
-                        // 布局创建（LaunchedEffect）与落笔时的 predict 自愈兜底
-                        actualSchema = savedSchema
-                    }
-                }
-                savedSchema in availableSchemas -> {
-                    if (savedSchema != currentSchema) {
-                        debugLog("onStartInput: Switching to saved schema: $savedSchema")
-                        schemaController.applyPageSizeSetting(savedSchema)
-                        rimeEngine.switchSchema(savedSchema)
-                    } else {
-                        // schema 已匹配：不再重复 switchSchema。
-                        // 旧实现为了「确保 processor 完全初始化」每次都重切，但 switchSchema 会
-                        // 阻塞取 rimeLock，并在锁内写 custom.yaml —— 每个输入框的首帧都在等这把锁。
-                        // 引擎已加载该方案时 processors 本来就绪，重切是纯浪费。
-                        debugLog("onStartInput: Schema already matches, skip re-switch")
-                    }
-                    actualSchema = savedSchema
-                }
-                SchemaManager.isSchemaCompiled(this@XimeInputMethodService, savedSchema) -> {
-                    debugLog("onStartInput: Schema compiled but not in get_schema_list, switching anyway")
-                    schemaController.applyPageSizeSetting(savedSchema)
-                    rimeEngine.switchSchema(savedSchema)
-                    actualSchema = savedSchema
-                }
-                availableSchemas.isNotEmpty() -> {
-                    val fallbackSchema = availableSchemas.first()
-                    debugLog("onStartInput: savedSchema '$savedSchema' not available, falling back to '$fallbackSchema'")
-                    schemaController.applyPageSizeSetting(fallbackSchema)
-                    rimeEngine.switchSchema(fallbackSchema)
-                    SettingsPreferences.setCurrentSchema(this, fallbackSchema)
-                    actualSchema = fallbackSchema
-                }
-                else -> actualSchema = savedSchema
-            }
-            sessionController.updateSchemaName()
-            // 方案可能已变化：刷新组合生词查重用的用户词库词集合（异步，失败静默）
-            refreshSchemeDictWords()
-                
-            // 从 user.yaml 恢复方案选项（中/西、简/繁等，含 ascii_mode）
-            sessionController.restorePersistedSchemaOptions()
-            updateUI()
-        } else {
+    // onStartInput 的方案恢复：所有可能等待 rimeLock 的操作都排到按键串行队列，避免主线程 ANR。
+    private fun restoreSchemaOnStartInput() {
+        keyRouter.postEditorRimeJobWithSession { ticket ->
+            restoreSchemaOnStartInputOnKeyThread(ticket)
+        }
+    }
+
+    private suspend fun restoreSchemaOnStartInputOnKeyThread(
+        ticket: ImeKeyRouter.EditorSessionTicket,
+    ) {
+        // 部署/全量编译进行中时沿用既有策略：跳过切换，避免新配置尚未可用时尝试切换。
+        if (rimeEngine.isMaintaining()) {
             debugLog("onStartInput: deployment in progress, skipping schema switch")
+            return
+        }
+        if (!keyRouter.isEditorSessionCurrent(ticket)) return
+
+        val savedSchema = SettingsPreferences.getCurrentSchema(this)
+        val currentSchema = rimeEngine.getCurrentSchema()
+        if (!keyRouter.isEditorSessionCurrent(ticket)) return
+        val availableSchemas = rimeEngine.getAvailableSchemas()
+        if (!keyRouter.isEditorSessionCurrent(ticket)) return
+        debugLog("onStartInput: saved=$savedSchema, current=$currentSchema, available=${availableSchemas.joinToString()}")
+
+        when {
+            isHandwritingSchema(savedSchema) -> {
+                debugLog("onStartInput: saved schema is handwriting, checking model files")
+                val modelOk = runCatching {
+                    val directory = com.kingzcheung.xime.model.ModelStorage.getModelDir(this, "ochwpro")
+                    com.kingzcheung.xime.model.ModelStorage.migrateLegacyForModel(this, "ochwpro")
+                    com.kingzcheung.xime.model.ModelPaths.child(directory, "ochwpro.onnx").isFile &&
+                        com.kingzcheung.xime.model.ModelPaths.child(directory, "char_index.json").isFile
+                }.getOrDefault(false)
+                if (!modelOk) {
+                    FileLogger.w(TAG, "Handwriting model not found, falling back to first available schema")
+                    withContext(Dispatchers.Main) {
+                        if (!keyRouter.isEditorSessionCurrent(ticket)) return@withContext
+                        android.widget.Toast.makeText(
+                            this@XimeInputMethodService, "请先下载手写模型", android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    val fallbackSchema = availableSchemas.firstOrNull() ?: savedSchema
+                    schemaController.applyPageSizeSetting(fallbackSchema)
+                    if (!keyRouter.isEditorSessionCurrent(ticket)) return
+                    sessionController.invalidateSchemaNameRefresh()
+                    rimeEngine.switchSchema(fallbackSchema)
+                    if (!keyRouter.isEditorSessionCurrent(ticket)) return
+                    SettingsPreferences.setCurrentSchema(this, fallbackSchema)
+                } else {
+                    debugLog("onStartInput: saved schema is handwriting, keeping handwriting mode")
+                    withContext(Dispatchers.Main) {
+                        if (keyRouter.isEditorSessionCurrent(ticket)) {
+                            keyboardViewModel.switchMain(com.kingzcheung.xime.keyboard.MainType.HANDWRITING)
+                        }
+                    }
+                }
+            }
+            savedSchema in availableSchemas -> {
+                if (savedSchema != currentSchema) {
+                    debugLog("onStartInput: Switching to saved schema: $savedSchema")
+                    schemaController.applyPageSizeSetting(savedSchema)
+                    if (!keyRouter.isEditorSessionCurrent(ticket)) return
+                    sessionController.invalidateSchemaNameRefresh()
+                    rimeEngine.switchSchema(savedSchema)
+                    if (!keyRouter.isEditorSessionCurrent(ticket)) return
+                } else {
+                    debugLog("onStartInput: Schema already matches, skip re-switch")
+                }
+            }
+            SchemaManager.isSchemaCompiled(this@XimeInputMethodService, savedSchema) -> {
+                debugLog("onStartInput: Schema compiled but not in get_schema_list, switching anyway")
+                schemaController.applyPageSizeSetting(savedSchema)
+                if (!keyRouter.isEditorSessionCurrent(ticket)) return
+                rimeEngine.switchSchema(savedSchema)
+                if (!keyRouter.isEditorSessionCurrent(ticket)) return
+            }
+            availableSchemas.isNotEmpty() -> {
+                val fallbackSchema = availableSchemas.first()
+                debugLog("onStartInput: savedSchema '$savedSchema' not available, falling back to '$fallbackSchema'")
+                schemaController.applyPageSizeSetting(fallbackSchema)
+                if (!keyRouter.isEditorSessionCurrent(ticket)) return
+                rimeEngine.switchSchema(fallbackSchema)
+                if (!keyRouter.isEditorSessionCurrent(ticket)) return
+                SettingsPreferences.setCurrentSchema(this, fallbackSchema)
+            }
+        }
+
+        if (!keyRouter.isEditorSessionCurrent(ticket)) return
+        sessionController.updateSchemaName()
+        refreshSchemeDictWords()
+        sessionController.restorePersistedSchemaOptions()
+        if (!keyRouter.isEditorSessionCurrent(ticket)) return
+        withContext(Dispatchers.Main) {
+            if (keyRouter.isEditorSessionCurrent(ticket)) updateUI()
         }
     }
 
@@ -3497,7 +3515,7 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
 
         syncVerboseLoggingToEngine()
         
-        restoreSchemaOnStartInput(restarting)
+        restoreSchemaOnStartInput()
 
         uiState.value = uiState.value.copy(
             // restarting = 宿主对**同一个**输入框调 restartInput（QQ 发送/撤回消息、
@@ -5041,9 +5059,8 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
     private var dictSnapshot: List<Triple<String, Long, Long>>? = null
     /** 最近一次解析结果（文件未变时直接复用）。 */
     private var schemeDictCache: SchemeDictCache? = null
-    /** 刷新协程是否在跑：并发触发（引擎就绪 + onStartInput）时避免重复解析。 */
-    @Volatile
-    private var schemeDictRefreshRunning = false
+    /** 刷新请求合并器：并发 force 请求在当前解析结束后补跑。 */
+    private val schemeDictRefreshGate = CoalescedForceRefreshGate()
 
     /**
      * 异步刷新 [schemeDictWords] / [schemeCharCodes]。
@@ -5060,15 +5077,30 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
      * 不做时间节流：[dictSnapshot] 的 (mtime, size) 比对已能跳过未变更的词典，
      * 每次调用只是十几个 stat，换来词库文件一经改动立即生效。
      */
-    private fun refreshSchemeDictWords() {
+    internal fun refreshSchemeDictWords(force: Boolean = false) {
         if (!com.kingzcheung.xime.rime.RimeEngine.isInitialized()) return
-        if (schemeDictRefreshRunning) return
-        schemeDictRefreshRunning = true
+        if (!schemeDictRefreshGate.tryStart(force)) return
         serviceScope.launch(Dispatchers.IO) {
+            var passCompleted = false
             try {
-                runCatching { doRefreshSchemeDictWords() }
+                var forceThisPass = force
+                while (true) {
+                    // force=true（部署后主动重载）：清掉快照缓存，强制重新解析单字码基底
+                    // 与方案词条闭包，确保「改单字词库→部署」后内存表立即生效，不必切输入框。
+                    if (forceThisPass) {
+                        dictSnapshot = null
+                        schemeDictCache = null
+                    }
+                    runCatching { doRefreshSchemeDictWords() }
+                    if (!schemeDictRefreshGate.finishPass()) {
+                        passCompleted = true
+                        break
+                    }
+                    // 有强制请求在上一轮期间到达：本轮结束后重跑，不丢部署后的刷新。
+                    forceThisPass = true
+                }
             } finally {
-                schemeDictRefreshRunning = false
+                if (!passCompleted) schemeDictRefreshGate.abort()
             }
         }
     }
@@ -5164,9 +5196,6 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                 // 这里需要的语义是「用户在启用方案主词典里本来就能打出的词」，派生库不算。
                 // 与下方 rootWords 的排除口径一致（3.3.22 已对 rootWords 修，此处补齐）。
                 if (name !in DERIVED_DICT_NAMES) words.add(word)
-                // 排除集按词典级别判定：该词典声明了 nofreq / no_auto_word 才排除其词条。
-                if (noFreqByDict[name] == true) noFreq.add(word)
-                if (noAutoWordByDict[name] == true) noAutoWord.add(word)
                 // 单字码不再从主词典混杂收集：改由专名单字表（auto_word.char_dict，
                 // 缺省 Flypy_char）提供。主码表里单字的简码与全码混在一起，拿它当造词
                 // 基底会编出用户实际打不出来的码；纯单字表（每字一行满四码）才可靠。
@@ -5184,6 +5213,8 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
 
         // 单独收集当前活动方案的真词条闭包，用作组合生词去重判据。
         // 仅查当前方案；排除 app 派生词典 word_freq / auto_word / candidate_order。
+        // no_auto_word / nofreq 排除集也**只取当前方案**：别的方案词典声明的排除项
+        // 不该影响当前方案的造词与词频（用户固定方案时，其他方案词库须完全隔离）。
         val rootWordCodes = HashMap<String, String>()
         if (activeRootDict.isNotEmpty()) {
             com.kingzcheung.xime.settings.DictionaryHelper.collectEntriesStreaming(
@@ -5192,8 +5223,15 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                     val f = java.io.File(rimeDir, "$name.dict.yaml")
                     if (!f.isFile) null else f.readText(Charsets.UTF_8)
                 },
+                onDictStart = { name, headerNoFreq, headerNoAutoWord ->
+                    if (name in cfgNoFreqDicts || headerNoFreq) noFreqByDict[name] = true
+                    if (name in cfgNoAutoWordDicts || headerNoAutoWord) noAutoWordByDict[name] = true
+                },
                 onEntry = { name, word, code ->
-                    if (word.isNotEmpty() && name !in DERIVED_DICT_NAMES) {
+                    if (word.isEmpty()) return@collectEntriesStreaming
+                    if (noFreqByDict[name] == true) noFreq.add(word)
+                    if (noAutoWordByDict[name] == true) noAutoWord.add(word)
+                    if (name !in DERIVED_DICT_NAMES) {
                         rootWords.add(word)
                         // 词 → 词典编码（多码空格追加）：仅组合生词可能产出的 2~4 字词
                         val len = word.codePointCount(0, word.length)
@@ -5563,12 +5601,13 @@ class XimeInputMethodService : InputMethodService(), LifecycleOwner, SavedStateR
                 recordedCodes.isNotEmpty() ->
                     recordAutoWord(text, recordedCodes, autoWordConfig, preferCode = actualCode)
                 codes.any { autoWordFixed[it]?.containsKey(text) == true } -> Unit
-                // 新词只记**用户实际敲的那个编码**（freqCode）：此前把该词全部理论编码
-                // 一起入库，3 字词 2-3 个码、多音字更多，导致词库条数按编码数倍数膨胀。
-                // 只记实际编码既贴合用户习惯，也不会造出没人会打的冗余条目。
+                // 新词按**取码规则**收录（schemeCodes：满四码基底 + 三个总规则算出的码，
+                // 如「邪修」→ xp+xq=xpxq），不用本次实际按键码（freqCode 可能是简码/前缀码
+                // ，如 yexp——记它会导致按规则码 xpxq 时搜不到、且词挂在错编码上）。
+                // codes 由 composeCodes 限量（每词最多 MAX_CODES_PER_WORD 条），不会无限膨胀。
                 else -> recordAutoWord(
                     text,
-                    listOf(actualCode),
+                    codes,
                     autoWordConfig,
                     preferCode = actualCode,
                 )

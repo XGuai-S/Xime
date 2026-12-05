@@ -59,6 +59,20 @@ class SensitiveClipboardDedupeTest {
     }
 
     @Test
+    fun `upsertAndTrim 命中旧普通文本行时升级为敏感`() {
+        val start = daoSource.indexOf("suspend fun upsertAndTrim(")
+        assertTrue("找不到 upsertAndTrim", start >= 0)
+        val rest = daoSource.substring(start)
+        val nextFun = rest.indexOf("\n    suspend fun ", 1).let { if (it < 0) rest.length else it }
+        val body = rest.substring(0, nextFun)
+        // 命中既有行且新判定为 sensitive、旧行为 text 时必须就地升级，
+        // 否则整包备份仍按 type IN('text','image') 导出明文。
+        assertTrue("命中既有行须调用 markSensitive 升级", "markSensitive(existing.id)" in body)
+        assertTrue("升级条件须检查传入类型为敏感", "type == ClipboardEntry.TYPE_SENSITIVE" in body)
+        assertTrue("升级条件须检查旧行为普通文本（只升不降）", "existing.type == ClipboardEntry.TYPE_TEXT" in body)
+    }
+
+    @Test
     fun `敏感类型常量存在且区别于普通文本`() {
         val entry = RepoFiles.file("src/main/java/com/kingzcheung/xime/clipboard/db/ClipboardEntry.kt").readText()
         assertTrue("缺少 TYPE_SENSITIVE 常量", "TYPE_SENSITIVE" in entry)

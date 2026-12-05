@@ -140,12 +140,14 @@ object ModelIndexLoader {
     private fun fetchText(url: String): String? {
         return try {
             val request = Request.Builder().url(url).build()
-            val response = client.newCall(request).execute()
-            if (response.isSuccessful) {
-                response.body.string().takeIf { it.isNotBlank() }
-            } else {
-                Log.w(TAG, "HTTP ${response.code} fetching $url")
-                null
+            // 必须 use{}：非 2xx 分支原先不关闭 body，连接会一直占用到 GC。
+            client.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    response.body.string().takeIf { it.isNotBlank() }
+                } else {
+                    Log.w(TAG, "HTTP ${response.code} fetching $url")
+                    null
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to fetch $url: ${e.message}")

@@ -5,6 +5,12 @@ import com.kingzcheung.xime.plugin.core.js.http.SseHostListener
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
+import okhttp3.Protocol
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.buffer
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import org.junit.Assert.assertEquals
@@ -14,6 +20,9 @@ import org.junit.Test
 import org.mockito.kotlin.mock
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * M06 回归：SSE 会话必须在**发起连接之前**登记。
@@ -124,6 +133,87 @@ class SseSessionRegistrationTest {
         api.close(id)
         api.close(id)
 
+        assertEquals(0, sessionCount(api))
+    }
+
+    @Test
+    fun `读取旧错误正文期间 close 并重连后不得交付错误或污染 lastError`() {
+        val callbacks = mutableListOf<Pair<EventSource, EventSourceListener>>()
+        val api = newApi { _ ->
+            EventSource.Factory { request, listener ->
+                object : EventSource {
+                    override fun request(): Request = request
+                    override fun cancel() = Unit
+                }.also { callbacks += it to listener }
+            }
+        }
+        val oldListener = RecordingListener()
+        val oldId = api.connect("https://example.com/old", emptyMap(), oldListener)
+        val readingBody = CountDownLatch(1)
+        val resumeBody = CountDownLatch(1)
+        val source = object : ForwardingSource(Buffer().writeUtf8("old failure")) {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                readingBody.countDown()
+                check(resumeBody.await(5, TimeUnit.SECONDS))
+                return super.read(sink, byteCount)
+            }
+        }.buffer()
+        val body = object : ResponseBody() {
+            override fun contentType() = null
+            override fun contentLength(): Long = -1L
+            override fun source(): BufferedSource = source
+        }
+        val response = Response.Builder()
+            .request(callbacks[0].first.request()).protocol(Protocol.HTTP_1_1)
+            .code(503).message("failure").body(body).build()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val failure = executor.submit {
+                callbacks[0].second.onFailure(callbacks[0].first, IOException("old"), response)
+            }
+            assertTrue("应阻塞在旧错误正文读取", readingBody.await(2, TimeUnit.SECONDS))
+            api.close(oldId)
+            val freshListener = RecordingListener()
+            api.connect("https://example.com/fresh", emptyMap(), freshListener)
+            resumeBody.countDown()
+            failure.get(2, TimeUnit.SECONDS)
+            callbacks[0].second.onEvent(callbacks[0].first, null, null, "stale")
+            callbacks[0].second.onClosed(callbacks[0].first)
+            callbacks[1].second.onEvent(callbacks[1].first, null, null, "fresh")
+
+            assertNull("关闭后的旧错误不得继续交付", oldListener.error)
+            assertNull(oldListener.done)
+            assertTrue(oldListener.data.isEmpty())
+            assertNull("旧错误不得覆盖新会话错误状态", api.lastError())
+            assertEquals(listOf("fresh"), freshListener.data)
+            assertEquals(1, sessionCount(api))
+        } finally {
+            resumeBody.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `onSessionAllocated 内 close 时返回的 source 仍会补取消`() {
+        var cancelled = false
+        val api = newApi { _ ->
+            EventSource.Factory { request, _ ->
+                object : EventSource {
+                    override fun request(): Request = request
+                    override fun cancel() { cancelled = true }
+                }
+            }
+        }
+        val listener = object : SseHostListener {
+            override fun onSessionAllocated(sessionId: Int) = api.close(sessionId)
+            override fun onData(text: String) = Unit
+            override fun onDone(fullText: String) = Unit
+            override fun onError(message: String) = Unit
+        }
+
+        api.connect("https://example.com/sse", emptyMap(), listener)
+
+        assertTrue("建连前关闭仍应取消随后返回的 source", cancelled)
         assertEquals(0, sessionCount(api))
     }
 

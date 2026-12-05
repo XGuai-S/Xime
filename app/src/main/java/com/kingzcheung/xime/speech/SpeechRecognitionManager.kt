@@ -11,8 +11,10 @@ import android.os.Looper
 import android.util.Log
 
 import androidx.annotation.RequiresPermission
+import kotlinx.coroutines.runBlocking
 import com.kingzcheung.xime.plugin.ActivePluginSelection
 import com.kingzcheung.xime.plugin.ExtensionManager
+import com.kingzcheung.xime.plugin.core.runtime.PluginManager
 import com.kingzcheung.xime.settings.SettingsPreferences
 import com.kingzcheung.xime.util.FileLogger
 import com.kingzcheung.xime.util.MicCaptureGate
@@ -47,6 +49,10 @@ class SpeechRecognitionManager(
 
     private var backend: AsrBackend? = null
     private var recordingThread: RecordingThread? = null
+    /** 已发布后端对应的设置选择；设置切换后下一次识别必须重建后端。 */
+    private var backendSelectionKey: String? = null
+    /** 已从当前槽位摘除、等待后台 preload 串行释放的旧实例。 */
+    private val staleBackendsToRelease = mutableListOf<AsrBackend>()
 
     // 会话序号：用于区分连续语音会话，防止旧会话的回收线程误释放新会话的后端
     private var sessionId = 0
@@ -117,6 +123,8 @@ class SpeechRecognitionManager(
         FileLogger.i(TAG, "Starting speech recognition")
         setState(RecognitionState.PROCESSING)
 
+        discardStaleBackendForSelectionChange()
+
         val loadEpoch = synchronized(preloadLock) {
             if (released) return
             if (loadingInProgress) {
@@ -155,6 +163,43 @@ class SpeechRecognitionManager(
         }
 
         startRecording()
+    }
+
+    /**
+     * 设置页可在 manager 常驻期间切换本地/在线或在线插件；旧实现只在 backend 为空时创建，
+     * 因而下一次识别仍把音频送到旧引擎。新会话开始前按选择指纹淘汰旧实例，释放放后台执行。
+     */
+    private fun discardStaleBackendForSelectionChange() {
+        val currentKey = currentBackendSelectionKey()
+        val shouldReload = synchronized(preloadLock) {
+            if (backend != null && AsrBackendSelection.isStale(backendSelectionKey, currentKey)) {
+                staleBackendsToRelease += backend!!
+                backend = null
+                backendSelectionKey = null
+                true
+            } else false
+        }
+        if (shouldReload) {
+            FileLogger.i(TAG, "ASR 后端选择已变化，将在后台重建")
+        }
+    }
+
+    private fun currentBackendSelectionKey(): String {
+        // 测试注入后端不依赖 Android 偏好；生产后端只追踪当前有效模式对应的 provider/model。
+        if (backendFactory != null) return "factory"
+        val useLocal = SettingsPreferences.isSttUseLocal(context)
+        val localModelId = if (useLocal) {
+            AsrModelManager(context.applicationContext).getSelectedModelId()
+        } else null
+        val onlinePluginId = if (useLocal) {
+            ""
+        } else {
+            ActivePluginSelection.resolve(
+                SettingsPreferences.getSttOnlinePluginId(context),
+                ExtensionManager.getEnabledAsrPluginIds(context),
+            )
+        }
+        return AsrBackendSelection.key(useLocal, onlinePluginId, localModelId)
     }
 
     private fun startRecording() {
@@ -316,7 +361,21 @@ class SpeechRecognitionManager(
             MicCaptureGate.release(MIC_OWNER)
             return
         }
-        record.startRecording()
+        // startRecording 可能抛 ERROR_INVALID_OPERATION / DEAD_OBJECT 等：失败必须立即
+        // 释放 AudioRecord 与麦克风闸门，否则设备被永久占住（其他录音路径锁死、
+        // 录音指示灯常亮），只能等闸门 5 分钟租约超时才恢复。
+        try {
+            record.startRecording()
+            if (record.recordingState != android.media.AudioRecord.RECORDSTATE_RECORDING) {
+                throw IllegalStateException("AudioRecord 未进入录音态: ${record.recordingState}")
+            }
+        } catch (e: Exception) {
+            FileLogger.e(TAG, "预启动录音失败，释放设备与麦克风闸门", e)
+            runCatching { record.stop() }
+            runCatching { record.release() }
+            MicCaptureGate.release(MIC_OWNER)
+            return
+        }
         synchronized(this) {
             preStartedRecord = record
         }
@@ -352,15 +411,20 @@ class SpeechRecognitionManager(
         mainHandler.removeCallbacks(pendingBackendRelease)
         pendingReleaseSession = -1
         cancelRecognition()
-        val b = synchronized(preloadLock) {
-            val tmp = backend
+        val backends = synchronized(preloadLock) {
+            val pending = buildList {
+                backend?.let(::add)
+                addAll(staleBackendsToRelease)
+            }
             backend = null
-            tmp
+            backendSelectionKey = null
+            staleBackendsToRelease.clear()
+            pending
         }
-        if (b != null) {
+        if (backends.isNotEmpty()) {
             // release() 含跨进程 IPC，放到后台线程执行，避免阻塞主线程（onDestroy 等场景）
             Thread {
-                b.release()
+                backends.forEach { b -> runCatching { b.release() } }
             }.start()
         }
     }
@@ -372,11 +436,25 @@ class SpeechRecognitionManager(
     private var released = false
 
     fun preload(): Boolean = synchronized(initializationLock) {
+        val staleBackends = synchronized(preloadLock) {
+            staleBackendsToRelease.toList().also { staleBackendsToRelease.clear() }
+        }
+        staleBackends.forEach { stale ->
+            runCatching { stale.release() }
+                .onFailure { FileLogger.w(TAG, "释放已切换的旧语音引擎失败", it) }
+        }
+        if (staleBackends.any { it is OfflineAsrBackend }) {
+            // OfflineAsrBackend 可能就是 AsrSupport 的常驻实例；释放后必须清除单例，
+            // 否则 create() 会把刚刚停掉的同一对象再次交给新会话。
+            runCatching { AsrSupport.releaseModel() }
+                .onFailure { FileLogger.w(TAG, "切换本地 ASR 后端时清理常驻模型失败", it) }
+        }
         val epoch = synchronized(preloadLock) {
             if (released) return false
             if (backend != null) return true
             lifecycleEpoch
         }
+        val selectionKey = currentBackendSelectionKey()
         var candidate: AsrBackend? = null
         var published = false
         try {
@@ -389,9 +467,14 @@ class SpeechRecognitionManager(
                 onError = { error -> handleError(error) }
             )
             if (!newBackend.initialize()) return false
+            if (currentBackendSelectionKey() != selectionKey) {
+                FileLogger.i(TAG, "ASR 后端加载期间选择已变化，丢弃旧实例")
+                return false
+            }
             synchronized(preloadLock) {
                 if (released || lifecycleEpoch != epoch) return false
                 backend = newBackend
+                backendSelectionKey = selectionKey
                 published = true
             }
             true
@@ -415,22 +498,25 @@ class SpeechRecognitionManager(
     }
 
     private fun createOnlineAsrBackend(): AsrBackend? {
-        val enabledPlugins = ExtensionManager.getEnabledAsrPlugins(context)
-        if (enabledPlugins.isEmpty()) return null
+        val enabledPluginIds = ExtensionManager.getEnabledAsrPluginIds(context)
+        if (enabledPluginIds.isEmpty()) return null
 
         val selectedId = SettingsPreferences.getSttOnlinePluginId(context)
         // 与插件管理页共用同一判定规则（ActivePluginSelection）：偏好不可用时回退首个已启用插件，
         // 并回填偏好，避免"识别在跑、插件页显示未使用"
-        val resolvedId = ActivePluginSelection.resolve(selectedId, enabledPlugins.map { it.first })
+        val resolvedId = ActivePluginSelection.resolve(selectedId, enabledPluginIds)
         if (resolvedId != selectedId) SettingsPreferences.setSttOnlinePluginId(context, resolvedId)
-        val selected = enabledPlugins.firstOrNull { it.first == resolvedId }
-            ?: enabledPlugins.firstOrNull()
-        val (_, plugin) = selected ?: return null
 
-        val backend = plugin.createBackend(context.applicationContext)
+        // 本方法只在 startRecognition 的后台 preload 线程调用；若实例被 idle reaper 回收，
+        // 这里等待同一 per-plugin lifecycle 锁完成按需补载，确保本次语音会话也能继续。
+        val plugin = runBlocking {
+            if (!PluginManager.ensurePluginLoaded(resolvedId)) return@runBlocking null
+            PluginManager.getPluginInstance(resolvedId) as? com.kingzcheung.xime.plugin.core.api.AsrPlugin
+        } ?: return null
+
         val pluginName = ExtensionManager.getAllInstalledPlugins()
-            .firstOrNull { it.id == selected.first }?.name ?: selected.first
-        return PluginAsrBackendAdapter(pluginName, backend)
+            .firstOrNull { it.id == resolvedId }?.name ?: resolvedId
+        return PluginAsrBackendAdapter(pluginName, plugin.createBackend(context.applicationContext))
     }
 
     private fun createAudioRecord(bufferSecs: Float = 2.0f): AudioRecord? {
@@ -626,9 +712,14 @@ class SpeechRecognitionManager(
             }
         }
 
-        /** 本会话是否仍拥有当前后端（活动会话未被新会话取代）。 */
+        /**
+         * 本会话是否仍拥有当前后端（活动会话未被新会话取代，且 manager 未整体释放）。
+         *
+         * 必须同时看 [released]：release() 不清 sessionId，若只比 session，
+         * 已释放的 backend 仍会被录音线程当成自己的，继而调 stop() 打到已释放实例。
+         */
         private fun ownsBackend(): Boolean =
-            session != 0 && synchronized(preloadLock) { session == sessionId }
+            session != 0 && synchronized(preloadLock) { !released && session == sessionId }
 
         /** 本会话开始向后端送音频：只有仍持有后端时才放开结果门。 */
         private fun markAudioFlowing() {
@@ -692,7 +783,14 @@ class SpeechRecognitionManager(
     }
 
     private fun handlePartialResult(text: String) {
+        if (suppressResults || activeSession == 0 || !audioFlowing) {
+            Log.d(TAG, "无效会话的部分识别结果已丢弃 len=${text.length}")
+            return
+        }
+        val session = activeSession
         mainHandler.post {
+            // 回调排队期间可能已取消或切换会话；必须再次核对，避免旧 partial 串入新会话。
+            if (suppressResults || activeSession != session || !audioFlowing) return@post
             if (text.isNotEmpty()) {
                 partialResultCallback?.invoke(text)
             }

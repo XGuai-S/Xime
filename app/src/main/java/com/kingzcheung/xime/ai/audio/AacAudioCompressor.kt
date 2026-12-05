@@ -82,7 +82,14 @@ object AacAudioCompressor {
             var outputDone = false
             val bytesPerSecond = SAMPLE_RATE * 2L
 
+            // 整体截止时间：编码器若持续返回 TRY_AGAIN_LATER/不产出 EOS，单看单次超时
+            // 会让循环永不退出（外层 catch 也触发不了）。按 PCM 时长估算上限。
+            val deadlineMs = System.currentTimeMillis() +
+                (pcmBytes.size.toLong() * 1000L / bytesPerSecond.coerceAtLeast(1)) * 2 + 10_000L
             while (!outputDone) {
+                if (System.currentTimeMillis() > deadlineMs) {
+                    throw IllegalStateException("AAC 编码超时（${pcmBytes.size} 字节 PCM）")
+                }
                 if (!inputDone) {
                     val inBufIndex = codec.dequeueInputBuffer(TIMEOUT_US)
                     if (inBufIndex >= 0) {

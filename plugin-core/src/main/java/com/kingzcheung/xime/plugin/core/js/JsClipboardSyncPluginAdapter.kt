@@ -3,10 +3,13 @@ package com.kingzcheung.xime.plugin.core.js
 import android.util.Log
 import com.kingzcheung.xime.plugin.core.api.ClipboardProfile
 import com.kingzcheung.xime.plugin.core.api.ClipboardSyncPlugin
+import com.kingzcheung.xime.plugin.core.js.http.BlobStore
 import com.kingzcheung.xime.plugin.core.js.sdk.JsPluginContract
 import com.kingzcheung.xime.plugin.core.model.PluginContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
 
 /**
  * clipboard_sync 类型 JS 插件的宿主侧适配器：实现 [ClipboardSyncPlugin] 接口。
@@ -21,7 +24,8 @@ import kotlinx.coroutines.withContext
  */
 class JsClipboardSyncPluginAdapter(
     runtime: JsScriptRuntime,
-    pluginContext: PluginContext
+    pluginContext: PluginContext,
+    private val blobStore: BlobStore? = null
 ) : JsPluginAdapter(runtime, pluginContext), ClipboardSyncPlugin {
 
     override suspend fun push(profile: ClipboardProfile): Boolean = withContext(Dispatchers.IO) {
@@ -47,15 +51,32 @@ class JsClipboardSyncPluginAdapter(
     }
 
     override suspend fun pull(): ClipboardProfile? = withContext(Dispatchers.IO) {
+        var receivedProfile = false
+        var accepted = false
+        var ownedBlobId: String? = null
         try {
             val result = runtime.callAsync(JsPluginContract.PATH_CLIPBOARD_PULL)
             val map = JsScriptRuntime.jsToKotlin(result) as? Map<*, *> ?: return@withContext null
+            receivedProfile = true
+            val rawBlobId = map["dataBlobId"]
+            val blobFile = if (rawBlobId != null) {
+                require(rawBlobId is String && rawBlobId.isNotBlank()) { "附件句柄为空或类型错误" }
+                val file = blobStore?.resolve(pluginContext.pluginInfo.id, rawBlobId)
+                    ?: error("附件句柄不存在或不属于当前插件")
+                ownedBlobId = rawBlobId
+                file
+            } else null
             val text = map["text"]?.toString() ?: ""
             val hasData = (map["hasData"] as? Boolean) ?: false
-            // 判空必须同时看 hasData：图片 profile 的 text 是空串（决策 D12），
-            // 只按 "text 非空" 判空会让纯图片条目永远被当作"无变更"。
+            // 图片的 text 为空；句柄须在判空前确认归属，空 profile 也要释放。
             if (text.isEmpty() && !hasData) return@withContext null
-            val data = map["data"] as? ByteArray
+            require(blobFile == null || hasData) { "附件句柄与 hasData 不一致" }
+            val data = if (blobFile != null) readClipboardBlob(blobFile) else map["data"] as? ByteArray
+            if (hasData) {
+                require(data != null && data.isNotEmpty() && data.size <= MAX_ATTACHMENT_BYTES) {
+                    "附件为空或超过 20MiB"
+                }
+            }
             val hash = map["hash"]?.toString()?.takeIf { it.isNotEmpty() }
                 ?: if (data != null) {
                     ClipboardProfile.sha256Hex(data)
@@ -69,13 +90,46 @@ class JsClipboardSyncPluginAdapter(
                 hasData = hasData,
                 dataName = map["dataName"]?.toString(),
                 data = data,
-                size = (map["size"] as? Number)?.toLong() ?: 0,
+                size = if (blobFile != null) data!!.size.toLong() else (map["size"] as? Number)?.toLong() ?: 0,
                 source = map["source"]?.toString()
-            )
+            ).also { accepted = true }
         } catch (e: Exception) {
             Log.e("JsClipboardSync", "pull failed", e)
             null
+        } finally {
+            ownedBlobId?.let { id ->
+                runCatching { blobStore?.release(id) }
+                    .onFailure { Log.w("JsClipboardSync", "release blob failed", it) }
+            }
+            if (receivedProfile && !accepted) {
+                runCatching {
+                    if (runtime.hasMethod(JsPluginContract.PATH_CLIPBOARD_ON_PULL_ERROR)) {
+                        runtime.callAsync(JsPluginContract.PATH_CLIPBOARD_ON_PULL_ERROR)
+                    }
+                }.onFailure { Log.w("JsClipboardSync", "notify pull failure failed", it) }
+            }
         }
+    }
+
+    private fun readClipboardBlob(file: File): ByteArray {
+        val length = file.length()
+        require(length in 1..MAX_ATTACHMENT_BYTES.toLong()) { "附件为空或超过 20MiB" }
+        return file.inputStream().use { input ->
+            val output = ByteArrayOutputStream(length.toInt())
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                // 文件可能在 length() 后增长；最多保留 20MiB，再探测一个字节。
+                val count = input.read(buffer, 0, minOf(buffer.size, MAX_ATTACHMENT_BYTES - output.size() + 1))
+                if (count < 0) break
+                require(count <= MAX_ATTACHMENT_BYTES - output.size()) { "附件超过 20MiB" }
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray().also { require(it.isNotEmpty()) { "附件为空" } }
+        }
+    }
+
+    private companion object {
+        const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
     }
 
     override suspend fun testConnection(): String? = withContext(Dispatchers.IO) {

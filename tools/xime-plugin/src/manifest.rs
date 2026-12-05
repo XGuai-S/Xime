@@ -55,6 +55,84 @@ fn default_entry() -> String {
     "main.js".to_string()
 }
 
+/// 拒绝宿主 kotlinx 解析器不支持的 json5 语法：单引号字符串、无引号对象键。
+///
+/// 宿主 `InstallerManager.manifestJson` 只启用 `allowComments` 与 `allowTrailingComma`
+/// （当前 kotlinx-serialization-json 1.11 无 `allowSingleQuotes`/`allowUnquotedKeys`）。
+/// CLI 若用完整 json5 宽松度解析，会让这类 manifest 在 build/check 通过却在安装时失败。
+/// 注释与字符串内容需跳过，避免把 `// it's fine` 或字符串里的单引号误判为语法。
+fn reject_json5_only_syntax(text: &str) -> Result<(), String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    // 上一个非空白、非注释的有效字符，用于判断 `'` 是否处于“键/值起始”位置。
+    let mut prev_significant: Option<u8> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                prev_significant = Some(b'"');
+                continue;
+            }
+            b'\'' => {
+                return Err("不支持单引号字符串，请改用双引号".to_string());
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' || b == b'$' => {
+                // 无引号标识符：只有紧跟 `:` 才是无引号键；否则是非法字面量，交给 json5 报错。
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || matches!(bytes[i], b'_' | b'$' | b'-' | b'.'))
+                {
+                    i += 1;
+                }
+                let word = &text[start..i];
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' && !matches!(word, "true" | "false" | "null") {
+                    return Err(format!("不支持无引号键 `{word}`，请改用双引号"));
+                }
+                prev_significant = Some(b'a');
+                continue;
+            }
+            b => {
+                if !b.is_ascii_whitespace() {
+                    prev_significant = Some(b);
+                }
+                i += 1;
+            }
+        }
+    }
+    let _ = prev_significant;
+    Ok(())
+}
+
 impl Manifest {
     /// manifest.json 路径（插件目录下）。
     pub fn path_in(plugin_dir: &Path) -> PathBuf {
@@ -66,7 +144,9 @@ impl Manifest {
         let path = Manifest::path_in(plugin_dir);
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
-        // json5 与宿主 kotlinx 宽松模式对齐（注释、尾逗号、单引号）
+        reject_json5_only_syntax(&text).map_err(|e| format!("manifest.json 格式不受支持: {e}"))?;
+        // 宿主 InstallerManager 的 kotlinx Json 只开到 comments + trailing comma，
+        // 上一步已拒绝单引号/无引号键。两侧口径一致，避免「CLI 通过、安装失败」。
         let manifest: Manifest =
             json5::from_str(&text).map_err(|e| format!("manifest.json 解析失败: {e}"))?;
         manifest.validate()?;
@@ -83,6 +163,13 @@ impl Manifest {
         }
         if !is_valid_entry(&self.entry) {
             return Err(format!("非法入口脚本: {}", self.entry));
+        }
+        // 构建产物不能覆盖清单、资源目录或伪装成源码/测试临时目录。
+        if [MANIFEST_FILE, "resources", "main.ts", "main.test.ts", ".xipm-test"]
+            .iter()
+            .any(|name| self.entry.eq_ignore_ascii_case(name))
+        {
+            return Err(format!("入口脚本与保留名称冲突: {}", self.entry));
         }
         if self.version.trim().is_empty() {
             return Err("version 不能为空".to_string());
@@ -205,13 +292,15 @@ pub fn is_valid_plugin_id(id: &str) -> bool {
     })
 }
 
-/// 入口脚本：普通文件名，不允许路径分隔符与 ".."。
+/// 入口脚本：与宿主一致的 ASCII 普通文件名，禁止路径穿越与目录自身。
 pub fn is_valid_entry(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && !name.contains('/')
-        && !name.contains('\\')
+        && name != "."
         && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// version：参与 xipk 包文件名，只允许安全文件名成分（字母/数字/点/下划线/连字符），
@@ -245,10 +334,28 @@ mod tests {
 
     #[test]
     fn entry_validation() {
-        assert!(is_valid_entry("main.js"));
-        assert!(!is_valid_entry(""));
-        assert!(!is_valid_entry("libs/main.js"));
-        assert!(!is_valid_entry("../main.js"));
+        for name in ["main.js", "custom-entry.js", "plugin", "test.js", "_entry-1.mjs"] {
+            assert!(is_valid_entry(name), "应接受入口: {name:?}");
+        }
+        assert!(is_valid_entry(&"a".repeat(128)));
+        for name in ["", ".", "..", "a..b", "libs/main.js", "libs\\main.js", "../main.js",
+            "C:entry.js", "entry name.js", "entry\n.js", "入口.js", "[name].js"]
+        {
+            assert!(!is_valid_entry(name), "应拒绝入口: {name:?}");
+        }
+        assert!(!is_valid_entry(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn reserved_entry_names_are_rejected_case_insensitively() {
+        for name in ["manifest.json", "MANIFEST.JSON", "resources", "Resources", "main.ts",
+            "MAIN.TS", "main.test.ts", "MAIN.TEST.TS", ".xipm-test", ".XIPM-TEST"]
+        {
+            let mut manifest: Manifest = json5::from_str(r#"{ "id": "demo" }"#).unwrap();
+            manifest.entry = name.to_string();
+            let error = manifest.validate().expect_err("入口不能覆盖保留名称");
+            assert!(error.contains("入口"), "{name}: {error}");
+        }
     }
 
     /// M10：version 参与包文件名，校验必须拒绝路径成分。
@@ -304,6 +411,19 @@ mod tests {
         assert_eq!(manifest.entry, "main.js");
         assert_eq!(manifest.version, "0.0.0");
         assert_eq!(manifest.r#type, "unknown");
+    }
+
+    #[test]
+    fn json5_only_syntax_is_rejected_before_parsing() {
+        // 宿主 kotlinx 只支持注释与尾逗号：单引号串/无引号键必须在 CLI 侧就拒绝。
+        assert!(reject_json5_only_syntax("{ 'id': 'demo' }").is_err());
+        assert!(reject_json5_only_syntax("{ id: 'demo' }").is_err());
+        assert!(reject_json5_only_syntax("{ \"id\": \"demo\" }").is_ok());
+        // 注释与字符串里的单引号/冒号不能被误判。
+        assert!(reject_json5_only_syntax("{ // it's fine\n \"id\": \"a:b\" }").is_ok());
+        assert!(reject_json5_only_syntax("{ /* don't */ \"id\": \"demo\" }").is_ok());
+        // 布尔/数字字面量不是无引号键。
+        assert!(reject_json5_only_syntax("{ \"id\": \"a\", \"flag\": true }").is_ok());
     }
 
     #[test]

@@ -14,6 +14,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import com.kingzcheung.xime.util.FileLogger
 import com.kingzcheung.xime.plugin.ExtensionManager
+import com.kingzcheung.xime.plugin.SecureValueCipher
 import com.kingzcheung.xime.plugin.core.api.BackupPlugin
 import com.kingzcheung.xime.plugin.core.api.RemoteBackupEntry
 import kotlinx.coroutines.sync.Mutex
@@ -33,7 +34,8 @@ import java.util.zip.ZipInputStream
  * 备份包格式（v1，兼容旧格式：`_xime_backup/` 前缀外的条目一律视为 rime 目录相对路径）：
  * - rime 目录文件（含 librime userdb 与 t9_digit.userdb，即自造词）在包根
  * - `_xime_backup/settings.json`                    设置项（kime_settings，类型保留）
- * - `_xime_backup/plugin_configs/<pluginId>.json`   插件配置（密文原样，安全换机不解密）
+ * - `_xime_backup/plugin_configs/<pluginId>.json`   插件配置（密文原样；密钥绑定本机、跨设备不可解，
+ *                                                   恢复时逐项校验，不可解则跳过并提示重填）
  * - `_xime_backup/plugins.xml`                      插件注册表（含启用状态）
  * - `_xime_backup/plugins/<pluginId>/…`             插件包（仅完整备份，包体可能数 MB）
  * - `_xime_backup/clipboard/manifest.json`           普通历史/快捷发送（排除 OTP，Room 合并）
@@ -257,6 +259,7 @@ object BackupManager {
     /** 删除远端备份条目。 */
     suspend fun deleteRemote(plugin: BackupPlugin, id: String): Boolean = plugin.deleteBackup(id)
 
+
     /**
      * 自动备份检查（定时任务入口）。距上次成功备份 >= [AutoBackup.INTERVAL_MS] 时，
      * 若已有已启用的备份插件且配置就绪，自动执行一次 [backupNow]。
@@ -267,8 +270,13 @@ object BackupManager {
      *
      * @return true=本次实际执行了备份
      */
+    /** 自动备份有效周期（小时）：用户设置优先，否则回退 xime.yaml。<=0 表示关闭。 */
+    fun effectiveAutoBackupIntervalHours(context: Context): Int =
+        SettingsPreferences.getAutoBackupIntervalHours(context)
+            ?: KeysConfigHelper.loadBackupConfig(context).autoIntervalHours
+
     suspend fun maybeAutoBackup(context: Context): Boolean {
-        val intervalMs = KeysConfigHelper.loadBackupConfig(context).autoIntervalHours.let { hours ->
+        val intervalMs = effectiveAutoBackupIntervalHours(context).let { hours ->
             if (hours <= 0) return false else hours * 60 * 60 * 1000L
         }
         // 还没到周期就直接返回：这是最便宜的判据（一次 SharedPreferences 读），
@@ -283,6 +291,12 @@ object BackupManager {
         // 配置未就绪（url/账号等必填项缺失）不自动备份，避免每天往错误地址传空包
         if (!plugin.second.isConfigured()) {
             Log.i(TAG, "AutoBackup: 备份插件未配置完整，跳过自动备份")
+            return false
+        }
+        // 未选择任何词库方案时不自动备份（与手动入口一致：未选即不可用），
+        // 否则会因 buildArchiveToFile 拒绝而无谓失败、并每天刷"自动备份失败"日志。
+        if (SettingsPreferences.getBackupSchemas(context).isEmpty()) {
+            Log.i(TAG, "AutoBackup: 未选择词库方案，跳过自动备份")
             return false
         }
         Log.i(TAG, "AutoBackup: 距上次备份 ${(System.currentTimeMillis() - last) / 3600_000}h（周期 ${intervalMs / 3600_000}h），开始自动备份")
@@ -425,7 +439,11 @@ object BackupManager {
         val outcome = restoreWithMirror(context) { restoreArchiveOutcome(
             context.filesDir,
             { prefsName, json ->
-                restorePrefsJson(context.getSharedPreferences(prefsName, Context.MODE_PRIVATE), json)
+                restorePrefsFromArchive(
+                    prefsName,
+                    context.getSharedPreferences(prefsName, Context.MODE_PRIVATE),
+                    json,
+                )
             },
             archive,
             visibleConfigWriter = { text -> UserConfigDir.writeCustomConfig(context, text) },
@@ -461,7 +479,21 @@ object BackupManager {
             // 这里**不能**只调 syncNow()：librime 的 `Synchronize` 只处理本机已有
             // `<词典名>.userdb` 的词典，换机/清数据时本机一个用户词库都没有，快照会被静默
             // 跳过（且 sync 仍返回成功）——曾是"显示恢复成功但词库是空的"的根因。
-            val snapshots = SyncManager.snapshotFiles(context)
+            val restoreRimeDir = File(context.filesDir, "rime")
+            // 优先只合并「本次恢复实际写入」的快照（精确、且不依赖当前方案选择）；
+            // 恢复清单缺失时退回按所选方案过滤（兼容旧包/异常）。
+            val restoredSnapshotPaths = outcome.restoredRimePaths
+                .filter { it.endsWith(".userdb.txt") }
+                .toSet()
+            val snapshots = if (restoredSnapshotPaths.isNotEmpty()) {
+                SyncManager.snapshotFiles(context).filter { file ->
+                    file.relativeTo(restoreRimeDir).path.replace('\\', '/') in restoredSnapshotPaths
+                }
+            } else {
+                val allowDict = SyncManager.schemeDictFilter(context, restoreRimeDir)
+                SyncManager.snapshotFiles(context)
+                    .filter { allowDict(it.name.removeSuffix(".userdb.txt")) }
+            }
             SyncManager.mergeSnapshots(context, snapshots)
                 .onSuccess { mergedCount ->
                     Log.i(TAG, "Restore: 自造词快照已合并（$mergedCount/${snapshots.size} 个文件）")
@@ -519,7 +551,11 @@ object BackupManager {
     fun restoreArchive(context: Context, archive: File): Result<Unit> {
         val filesDir = context.filesDir
         return restoreWithMirror(context) { restoreArchiveOutcome(filesDir, { prefsName, json ->
-            restorePrefsJson(context.getSharedPreferences(prefsName, Context.MODE_PRIVATE), json)
+            restorePrefsFromArchive(
+                    prefsName,
+                    context.getSharedPreferences(prefsName, Context.MODE_PRIVATE),
+                    json,
+                )
         }, archive, visibleConfigWriter = { text ->
             UserConfigDir.writeCustomConfig(context, text)
         }, userDataWriter = { fileName, text ->
@@ -537,7 +573,11 @@ object BackupManager {
     fun restoreArchive(context: Context, bytes: ByteArray): Result<Unit> {
         val filesDir = context.filesDir
         return restoreWithMirror(context) { restoreArchiveOutcome(filesDir, { prefsName, json ->
-            restorePrefsJson(context.getSharedPreferences(prefsName, Context.MODE_PRIVATE), json)
+            restorePrefsFromArchive(
+                    prefsName,
+                    context.getSharedPreferences(prefsName, Context.MODE_PRIVATE),
+                    json,
+                )
         }, bytes.inputStream(), visibleConfigWriter = { text ->
             UserConfigDir.writeCustomConfig(context, text)
         }, userDataWriter = { fileName, text ->
@@ -555,7 +595,7 @@ object BackupManager {
      */
     internal enum class RestoreFailure(val label: String) {
         PREFERENCES("设置"), USER_DATA("用户词表"), CONFIG("配置"), CLIPBOARD("剪贴板"),
-        MIRROR("可见目录同步"), SCHEMAS("启用方案"),
+        MIRROR("可见目录同步"), SCHEMAS("启用方案"), PLUGIN_CONFIG("插件配置"),
     }
 
     internal class PartialRestoreException(val failures: Set<RestoreFailure>) : java.io.IOException(
@@ -661,7 +701,11 @@ object BackupManager {
         val staging = File(filesDir, STAGING_DIR_NAME)
         val rollback = File(filesDir, ROLLBACK_DIR_NAME)
         val journal = File(filesDir, JOURNAL_FILE_NAME)
-        val plan = mutableListOf<String>()
+        // 用 LinkedHashSet 去重：备份包可能出现同路径重复条目（例如 zip 里同时有
+        // "rime/x" 与大小写/分隔符差异导致规范化为同一目标的条目）。plan 若有重复，
+        // RestoreFileTransaction.commit 的 targets.add 会失败，表现为
+        // 「备份恢复文件事务未完成」而用户完全无法恢复。
+        val plan = LinkedHashSet<String>()
         val transaction = RestoreFileTransaction(filesDir, staging, rollback, journal, transactionIo)
         var ownsStaging = false
         try {
@@ -744,10 +788,18 @@ object BackupManager {
                         }
                         when {
                             rel == MANIFEST_ENTRY -> formatVersion = parseFormatVersion(data)
-                            rel == "settings.json" -> pendingPrefs += PREFS_NAME_SETTINGS to data
+                            rel == "settings.json" -> {
+                                // 与剪贴板清单同样计入内存预算：这些条目会常驻内存直到提交，
+                                // 不设上限时损坏/构造包可把接近上限的配置全部驻留堆内。
+                                pendingMemBytes += data.size
+                                require(pendingMemBytes <= MAX_PENDING_MEMORY_BYTES) { "备份包设置超过内存预算" }
+                                pendingPrefs += PREFS_NAME_SETTINGS to data
+                            }
                             rel.startsWith("plugin_configs/") && rel.endsWith(".json") -> {
                                 val pluginId = rel.removePrefix("plugin_configs/").removeSuffix(".json")
                                 if (isSafeId(pluginId)) {
+                                    pendingMemBytes += data.size
+                                    require(pendingMemBytes <= MAX_PENDING_MEMORY_BYTES) { "备份包插件配置超过内存预算" }
                                     pendingPrefs += PREFS_PREFIX_PLUGIN_CFG + pluginId to data
                                 }
                             }
@@ -806,6 +858,15 @@ object BackupManager {
                     // 若这里用原始 name，含反斜杠或 "./" 前缀的条目会写成另一个文件名，
                     // 旧换入实现曾跳过缺失源文件，导致静默「恢复成功」但少文件。
                     val normalizedName = name.replace('\\', '/').removePrefix("./")
+                    // rime/logs 是 librime 的运行期日志目录，且里面由 C++ 侧创建了
+                    // rime.kime.INFO/ERROR 等**符号链接**。恢复事务的路径安全检查
+                    // 明确拒绝符号链接（防越界写），一旦备份包含这些条目，
+                    // 整个恢复必然失败在「恢复事务路径不能是符号链接」，用户完全无法恢复。
+                    // 日志没有任何恢复价值，直接在入口丢弃（兼容已存在的旧备份包）。
+                    if (isRuntimeLogEntry(normalizedName)) {
+                        zis.closeEntry()
+                        continue
+                    }
                     val target = File(stagingRime, normalizedName)
                     val canonicalRoot = stagingRime.canonicalPath + File.separator
                     if (target.canonicalPath != canonicalRoot.removeSuffix(File.separator) &&
@@ -911,7 +972,7 @@ object BackupManager {
                 }
             }
             // —— 阶段二：换入（带事务日志，可回滚） ——
-            if (!transaction.commit(plan)) {
+            if (!transaction.commit(plan.toList())) {
                 return Result.failure(
                     Exception("备份恢复文件事务未完成；已保留尚需处理的恢复材料，请重试或检查恢复日志")
                 )
@@ -919,6 +980,15 @@ object BackupManager {
             // 文件已提交：继续各项副作用，并向外报告部分完成，不回滚已恢复的文件。
             val failures = linkedSetOf<RestoreFailure>()
             pendingPrefs.forEach { (prefsName, data) ->
+                // 插件配置以 Android Keystore 主密钥加密，密钥绑定本机签名身份、**不随备份迁移**。
+                // 跨设备/重装恢复时密文无法解密：若照写回去，配置项全部显示为空，用户会以为
+                // 账号密码「被恢复丢掉了」，实际是密文不可解。先逐项验证可解性，整份不可解则跳过
+                // 并明确报告，让 UI 提示「需重新填写」，而不是静默写坏数据。
+                if (prefsName.startsWith(PREFS_PREFIX_PLUGIN_CFG) && !pluginConfigDecryptable(data)) {
+                    failures += RestoreFailure.PLUGIN_CONFIG
+                    FileLogger.w(TAG, "插件配置 $prefsName 密文不可解密（密钥不随备份迁移），已跳过，需重新填写")
+                    return@forEach
+                }
                 try {
                     prefsRestorer(prefsName, data)
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1023,9 +1093,23 @@ object BackupManager {
         return match.groupValues.getOrNull(1)?.toIntOrNull() ?: 0
     }
 
+    /** 恢复时跳过的 librime 运行期日志目录（内含符号链接，事务安全检查会拒绝）。 */
+    private const val RIME_LOG_DIR = "logs"
+
     /** 元数据 id 安全性：非空且不含路径分隔符（防 marketplace/manifests 目录穿越）。 */
     private fun isSafeId(id: String): Boolean =
         id.isNotBlank() && !id.contains('/') && !id.contains('\\') && id != "." && id != ".."
+
+    /**
+     * librime 运行期日志目录条目（`rime/logs/...`）。
+     *
+     * 该目录由 librime 自行创建，并含有 `rime.kime.INFO` 等**符号链接**。
+     * 恢复事务的路径安全策略拒绝符号链接（防止经软链写到 filesDir 之外），
+     * 因此这些条目必须整体跳过，否则恢复会在 commit 阶段必然失败。
+     * 日志不携带任何用户数据，跳过不影响恢复完整性。
+     */
+    private fun isRuntimeLogEntry(normalizedName: String): Boolean =
+        normalizedName == RIME_LOG_DIR || normalizedName.startsWith("$RIME_LOG_DIR/")
 
     /**
      * 备份包**压缩体**大小上限（本地 SAF 导入与远端恢复共用同一个包）。
@@ -1120,6 +1204,30 @@ object BackupManager {
     }
 
     /**
+     * 备份包中插件配置的全部密文是否都能用**本机**密钥解密。
+     *
+     * 插件配置由 [SecureValueCipher] 以 Android Keystore 主密钥加密，密钥绑定本机签名身份、
+     * **不随备份迁移**。跨设备或重装恢复时密文无法解密：此时应整份跳过并明确提示重填，
+     * 而不是把坏密文写回（那样配置项会显示为空，用户误以为账号被恢复丢掉了）。
+     */
+    private fun pluginConfigDecryptable(data: ByteArray): Boolean {
+        val root = runCatching { org.json.JSONObject(String(data, Charsets.UTF_8)) }.getOrNull()
+            ?: return false
+        val keys = java.util.ArrayList<String>()
+        val iterator = root.keys()
+        while (iterator.hasNext()) keys.add(iterator.next())
+        if (keys.isEmpty()) return true
+        for (key in keys) {
+            val entry = root.optJSONObject(key) ?: continue
+            if (entry.optString("t", "") != "s") continue
+            val value = entry.optString("v", "")
+            // 明文（无 enc: 前缀）按原样可用；密文解密失败才视为不可用。
+            if (value.startsWith("enc:") && SecureValueCipher.decrypt(value) == null) return false
+        }
+        return true
+    }
+
+    /**
      * 恢复时必须丢弃的设置键（H2）。
      *
      * 这些键代表「用户对某个插件/域名的显式授权」或「安全开关」，
@@ -1133,8 +1241,20 @@ object BackupManager {
         "^plugin_(net_auth|net_pending|enabled|dev_mode)"
     )
 
+    internal fun restorePrefsFromArchive(prefsName: String, prefs: SharedPreferences, json: ByteArray) {
+        restorePrefsJson(
+            prefs,
+            json,
+            syncRuntimeState = prefsName == PREFS_NAME_SETTINGS,
+        )
+    }
+
     /** 按 [prefsToJson] 的类型标注恢复 prefs（合并写，不删除备份中不存在的新增键）。 */
-    fun restorePrefsJson(prefs: SharedPreferences, json: ByteArray) {
+    fun restorePrefsJson(
+        prefs: SharedPreferences,
+        json: ByteArray,
+        syncRuntimeState: Boolean = false,
+    ) {
         val root = org.json.JSONObject(json.toString(Charsets.UTF_8))
         val editor = prefs.edit()
         var skipped = 0
@@ -1158,6 +1278,7 @@ object BackupManager {
             }
         }
         check(editor.commit()) { "恢复设置写入未完成" }
+        if (syncRuntimeState) SettingsPreferences.syncLongPressDirectCommitState(prefs)
         if (skipped > 0) {
             FileLogger.w(TAG, "恢复设置：已跳过 $skipped 个插件授权/启用类敏感键（需用户重新确认）")
         }

@@ -62,13 +62,25 @@ class ClipboardSensitivityTest {
     }
 
     @Test
-    fun `very long text does not throw and is scanned by prefix`() {
+    fun `very long text does not throw and scans complete stored range`() {
         val huge = "x".repeat(100_000)
-        // 不应抛异常、不应卡住（超长只扫前 4096 字符）
+        // 100,000 字符是本机剪贴板文本上限，范围内需要完整扫描。
         assertFalse(ClipboardSensitivity.containsHighRiskCredential(huge))
         // 前缀里带凭据仍能识别
         val hugeWithKey = "sk-proj-abcdefghijklmnopqrstuvwxyz123456" + "x".repeat(100_000)
         assertTrue(ClipboardSensitivity.containsHighRiskCredential(hugeWithKey))
+
+        val hugeWithKeyAtTail = "x".repeat(90_000) + " password: secret123"
+        assertTrue(
+            "高风险凭据出现在前 4096 字符之后也必须识别",
+            ClipboardSensitivity.containsHighRiskCredential(hugeWithKeyAtTail),
+        )
+
+        val tooHugeToClassify = "x".repeat(100_001)
+        assertTrue(
+            "超过完整扫描范围且无法完整检查时必须按敏感处理",
+            ClipboardSensitivity.containsHighRiskCredential(tooHugeToClassify),
+        )
     }
 
     @Test

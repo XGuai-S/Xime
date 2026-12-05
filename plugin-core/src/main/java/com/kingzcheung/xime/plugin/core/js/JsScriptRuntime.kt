@@ -30,11 +30,15 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -98,8 +102,16 @@ class JsScriptRuntime(
         /** JS 执行线程名前缀（[executor] 单线程）：[awaitIdle] 据此避免自等死锁。 */
         private const val JS_THREAD_PREFIX = "xime-js-"
 
+        private const val CALLBACK_THREAD_PREFIX = "xime-js-callback-"
+
         /** 网络回调（SSE/WS 事件）超时：回调应短促，恶意死循环回调兜底。 */
         private const val CALLBACK_TIMEOUT_MS = 5_000L
+
+        /** 每个插件最多暂存的网络回调数量；超过后丢弃新回调，避免网络事件撑大内存。 */
+        private const val CALLBACK_QUEUE_CAPACITY = 64
+
+        /** 回调丢弃日志最短间隔，避免过载时刷屏。 */
+        private const val CALLBACK_DROP_LOG_INTERVAL_NANOS = 5_000_000_000L
 
         /** 候选词变换（hotPath）超时：调用发生在按键路径，超时即回退原始候选（不中毒）。 */
         const val TRANSFORM_TIMEOUT_MS = 15L
@@ -231,7 +243,20 @@ class JsScriptRuntime(
 
     private val api: JsHostApi = hostApi ?: JsHostApiImpl(pluginId, pluginDir, configStore)
 
-    /** 网络回调槽（SSE/WS 事件）投递线程：与业务调用共享单线程执行器（串行）。 */
+    /** 回调队列限量独立调度；其工作线程可安全调用 [runGuarded] 等待 JS 主执行器。 */
+    private val callbackExecutor = ThreadPoolExecutor(
+        1,
+        1,
+        0L,
+        TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue(CALLBACK_QUEUE_CAPACITY),
+        { r -> Thread(r, CALLBACK_THREAD_PREFIX + pluginId).apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy()
+    )
+
+    private val lastCallbackDropLogAtNanos = AtomicLong(0L)
+
+    /** QuickJS 实例执行线程：业务调用与回调求值串行。 */
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, JS_THREAD_PREFIX + pluginId).apply { isDaemon = true }
     }
@@ -274,6 +299,9 @@ class JsScriptRuntime(
      */
     @Volatile
     private var pendingBinaryArgs: List<ByteArray> = emptyList()
+
+    @Volatile
+    private var pendingCallbackIsCurrent: (() -> Boolean)? = null
 
     @Volatile
     private var loaded = false
@@ -320,6 +348,19 @@ class JsScriptRuntime(
 
     /** SSE 会话 id 集合（用于 close 时统一清理）。 */
     private val activeSseSessions = ConcurrentHashMap.newKeySet<Int>()
+
+    private val wsGeneration = AtomicLong(0L)
+    private val wsSessionLock = Any()
+
+    private class SseCallbackSession {
+        var id = -1
+        var terminated = false
+        var pendingCallbacks = 0
+        @Volatile var cancelled = false
+    }
+
+    /** 自然终态后保留至回调排空，使 closeStream 仍能撤销已排队的事件。 */
+    private val sseCallbackSessions = ConcurrentHashMap<Int, SseCallbackSession>()
 
     // ---- 初始化：宿主白名单注入 + 引导脚本 ----
 
@@ -435,6 +476,10 @@ class JsScriptRuntime(
             // 越界/已清空返回 null（插件拿到 undefined，不会拿到上一次调用的残留字节）。
             function(BIN_SLOT_FN) { args ->
                 pendingBinaryArgs.getOrNull(num(args, 0).toInt())?.toUByteArray()
+            }
+            // 在 evaluate 已取得引擎 JS 锁后复核，不能只在提交任务前判断。
+            function("isCallbackCurrent") { _ ->
+                !closed && pendingCallbackIsCurrent?.invoke() == true
             }
             function("utf8Encode") { args ->
                 str(args, 0).toByteArray(Charsets.UTF_8).toUByteArray()
@@ -948,18 +993,14 @@ class JsScriptRuntime(
                 // 会话 id 由宿主在建连**之前**经 listener.onSessionAllocated 交付：
                 // 连接可能立即失败/立即结束，那时 onError/onDone 必须先知道自己的 id，
                 // 才能把 id 从 activeSseSessions 里摘掉（否则该 id 永远留在集合里）。
-                val sessionHolder = java.util.concurrent.atomic.AtomicInteger(-1)
-                // 终态是否已到达：连接立即失败/立即结束时，onError/onDone 会在 connect
-                // 返回之前跑完。此时**不能**在返回后再补登记（会把刚摘掉的 id 加回去，
-                // 死 id 永久滞留 —— 正是本缺陷的核心症状）。
-                val terminated = java.util.concurrent.atomic.AtomicBoolean(false)
+                val session = SseCallbackSession()
                 val sessionId = sseHostApi.connect(
-                    url, headers, streamedListener(sessionHolder, terminated), timeoutMillis, method, body
+                    url, headers, streamedListener(session), timeoutMillis, method, body
                 )
                 if (sessionId >= 0) {
-                    // 兼容未调用 onSessionAllocated 的宿主实现：返回后补登记（只补一次）
-                    if (sessionHolder.compareAndSet(-1, sessionId) && !terminated.get()) {
-                        activeSseSessions.add(sessionId)
+                    // 兼容未调用 onSessionAllocated 的宿主；立即终态后不能重新登记。
+                    synchronized(session) {
+                        if (session.id < 0) registerSseSession(session, sessionId)
                     }
                     asyncResult(true, JsPluginContract.ERR_NETWORK, null, value = sessionId)
                 } else {
@@ -967,8 +1008,11 @@ class JsScriptRuntime(
                     // activeSseSessions），但会话表那边已被回滚、不会再发 onDone/onError。
                     // 不在这里摘掉的话，这个 id 会永久留在活动集合里（槽位泄漏），
                     // 直到 runtime 关闭才被一并清理。
-                    val allocated = sessionHolder.getAndSet(-1)
-                    if (allocated >= 0) activeSseSessions.remove(allocated)
+                    synchronized(session) {
+                        session.cancelled = true
+                        activeSseSessions.remove(session.id)
+                        sseCallbackSessions.remove(session.id, session)
+                    }
                     asyncResult(
                         false, JsPluginContract.ERR_NETWORK,
                         sseHostApi.lastError() ?: "流式连接失败"
@@ -977,6 +1021,9 @@ class JsScriptRuntime(
             }
             asyncFunction<Any?>(bridgeName("closeStream")) { args ->
                 val id = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                sseCallbackSessions.remove(id)?.let { session ->
+                    synchronized(session) { session.cancelled = true }
+                }
                 if (activeSseSessions.remove(id)) sseHostApi.close(id)
                 asyncResult(true, JsPluginContract.ERR_NETWORK, null)
             }
@@ -987,30 +1034,36 @@ class JsScriptRuntime(
      * SSE 会话监听：会话 id 由宿主在建连前回填（`onSessionAllocated`），
      * 故「连接立即失败」时 onError 也能拿到正确 id 并清理活动集合。
      */
-    private fun streamedListener(
-        sessionHolder: java.util.concurrent.atomic.AtomicInteger,
-        terminated: java.util.concurrent.atomic.AtomicBoolean
-    ): SseHostListener {
+    private fun registerSseSession(session: SseCallbackSession, id: Int) = synchronized(session) {
+        session.id = id
+        if (!closed && !session.cancelled && !session.terminated) {
+            sseCallbackSessions[id] = session
+            activeSseSessions.add(id)
+        }
+    }
+
+    private fun streamedListener(session: SseCallbackSession): SseHostListener {
         return object : SseHostListener {
-            private val sid: Int get() = sessionHolder.get()
-            override fun onSessionAllocated(sessionId: Int) {
-                // 建连前登记：立即终态时 onDone/onError 才摘得掉自己
-                sessionHolder.set(sessionId)
-                if (!terminated.get()) activeSseSessions.add(sessionId)
-            }
-            override fun onData(text: String) = dispatchCallback(CB_ON_SSE_DATA, listOf(sid, text))
-            override fun onDone(fullText: String) {
-                val id = sid
-                terminated.set(true)
-                // 幂等：可能已被 closeStream / close() 清过
-                if (id >= 0) activeSseSessions.remove(id)
-                dispatchCallback(CB_ON_SSE_DONE, listOf(id, fullText))
-            }
-            override fun onError(message: String) {
-                val id = sid
-                terminated.set(true)
-                if (id >= 0) activeSseSessions.remove(id)
-                dispatchCallback(CB_ON_SSE_ERROR, listOf(id, message))
+            override fun onSessionAllocated(sessionId: Int) = registerSseSession(session, sessionId)
+            override fun onData(text: String) = enqueue(CB_ON_SSE_DATA, text, terminal = false)
+            override fun onDone(fullText: String) = enqueue(CB_ON_SSE_DONE, fullText, terminal = true)
+            override fun onError(message: String) = enqueue(CB_ON_SSE_ERROR, message, terminal = true)
+
+            private fun enqueue(method: String, text: String, terminal: Boolean) = synchronized(session) {
+                if (session.cancelled || session.terminated) return@synchronized
+                if (terminal) {
+                    session.terminated = true
+                    activeSseSessions.remove(session.id)
+                }
+                session.pendingCallbacks++
+                dispatchCallback(method, listOf(session.id, text), { !session.cancelled }) {
+                    synchronized(session) {
+                        session.pendingCallbacks--
+                        if (session.terminated && session.pendingCallbacks == 0) {
+                            sseCallbackSessions.remove(session.id, session)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1021,7 +1074,10 @@ class JsScriptRuntime(
             val url = str(args, 0)
             val headers = headersFrom(args.getOrNull(1))
             val api = wsHostApi
-            val ok = api?.connect(url, headers, wsListener) ?: false
+            val ok = synchronized(wsSessionLock) {
+                val generation = wsGeneration.incrementAndGet()
+                api?.connect(url, headers, wsListener(generation)) ?: false
+            }
             asyncResult(ok, JsPluginContract.ERR_NETWORK, api?.lastError() ?: "连接失败")
         }
         asyncFunction<Any?>(bridgeName("sendText")) { args ->
@@ -1037,21 +1093,25 @@ class JsScriptRuntime(
             asyncResult(ok, JsPluginContract.ERR_NETWORK, api?.lastError() ?: "发送失败")
         }
         asyncFunction<Any?>(bridgeName("close")) { _ ->
-            wsHostApi?.close()
+            synchronized(wsSessionLock) {
+                wsGeneration.incrementAndGet()
+                wsHostApi?.close()
+            }
             asyncResult(true, JsPluginContract.ERR_NETWORK, null)
         }
         // 同步：连接状态（纯内存读，无 IO）
         function("getState") { _ -> wsHostApi?.getState() ?: 0 }
     }
 
-    private val wsListener = object : WsHostListener {
-        override fun onOpen() = dispatchCallback(CB_ON_WS_OPEN, emptyList())
-        override fun onMessage(text: String) = dispatchCallback(CB_ON_WS_MESSAGE, listOf(text))
-        override fun onBinary(data: ByteArray) = dispatchCallback(CB_ON_WS_BINARY, listOf(data))
-        override fun onError(message: String) = dispatchCallback(CB_ON_WS_ERROR, listOf(message))
-        override fun onClose() {
-            dispatchCallback(CB_ON_WS_CLOSE, emptyList())
-        }
+    private fun wsListener(generation: Long) = object : WsHostListener {
+        private fun dispatch(method: String, args: List<Any?>) =
+            dispatchCallback(method, args, { wsGeneration.get() == generation })
+
+        override fun onOpen() = dispatch(CB_ON_WS_OPEN, emptyList())
+        override fun onMessage(text: String) = dispatch(CB_ON_WS_MESSAGE, listOf(text))
+        override fun onBinary(data: ByteArray) = dispatch(CB_ON_WS_BINARY, listOf(data))
+        override fun onError(message: String) = dispatch(CB_ON_WS_ERROR, listOf(message))
+        override fun onClose() = dispatch(CB_ON_WS_CLOSE, emptyList())
     }
 
     private fun ObjectBindingScope.buildCryptoTable() {
@@ -1290,33 +1350,66 @@ class JsScriptRuntime(
 
     // ---- 回调槽投递（WS/SSE 事件） ----
 
-    /** 投递事件到 JS 导出对象回调槽（短超时，不中毒）。 */
-    private fun dispatchCallback(method: String, args: List<Any?>) {
-        if (!loaded || poisoned) return
-        val (argsJs, binaries) = argsExpr(args)
-        val expr = slotExpr(method, argsJs)
-        // **不能在这里同步等待**：SSE/WS 回调由 OkHttp 的读线程直接调用，
-        // 旧实现走 runGuarded(...future.get(5s)) 会让流读取线程阻塞最多 5 秒——
-        // WS 心跳/pong 发不出去会被判死，事件在底层缓冲里堆积。
-        //
-        // 这里直接在 [executor] 上提交任务，**不**再用 runGuarded 包一层：
-        // runGuarded 内部也是 executor.submit，再套一层单线程 executor 会自等死锁。
-        // executor 是单线程 FIFO，事件顺序与到达顺序一致。
+    /** 投递事件到 JS 导出对象回调槽；超时不中毒，队列过载时丢弃新事件。 */
+    private fun dispatchCallback(
+        method: String,
+        args: List<Any?>,
+        isCurrent: () -> Boolean,
+        onFinished: () -> Unit = {}
+    ) {
+        if (!loaded || closed || poisoned || !isCurrent()) {
+            onFinished()
+            return
+        }
+        val enqueuedAtNanos = System.nanoTime()
         try {
-            executor.execute {
-                if (closed || poisoned) return@execute
-                pendingBinaryArgs = binaries
+            callbackExecutor.execute {
                 try {
-                    runBlocking { engine.evaluate<Any?>(expr, filename = entryScript) }
+                    if (closed || poisoned || !isCurrent()) return@execute
+                    // 二进制槽和 JS 表达式在回调线程准备，避免网络读线程做大对象转换。
+                    val (argsJs, binaries) = argsExpr(args)
+                    val expr = "globalThis.$BOOTSTRAP_SCOPE.isCallbackCurrent() && (${slotExpr(method, argsJs)})"
+                    val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - enqueuedAtNanos)
+                    val remainingMs = callbackTimeoutMs - elapsedMs
+                    if (remainingMs <= 0) {
+                        logCallbackDropped("$method 回调排队超时")
+                        return@execute
+                    }
+                    when (runGuarded(remainingMs, poisonOnTimeout = false, binaries = binaries) {
+                        pendingCallbackIsCurrent = isCurrent
+                        try {
+                            runBlocking { engine.evaluate<Any?>(expr, filename = entryScript) }
+                        } finally {
+                            pendingCallbackIsCurrent = null
+                        }
+                    }) {
+                        is GuardResult.Ok -> Unit
+                        GuardResult.TimedOut -> if (!closed) logCallbackDropped("$method 回调执行超时")
+                    }
                 } catch (e: Exception) {
-                    api.log("$method 回调失败: ${e.message}")
-                    logScriptError("$method 回调", e)
+                    if (!closed) {
+                        api.log("$method 回调失败: ${e.message}")
+                        logScriptError("$method 回调", e)
+                    }
                 } finally {
-                    pendingBinaryArgs = emptyList()
+                    onFinished()
                 }
             }
-        } catch (e: java.util.concurrent.RejectedExecutionException) {
-            // 运行时已关闭：静默丢弃，不是脚本错误
+        } catch (_: RejectedExecutionException) {
+            onFinished()
+            logCallbackDropped("$method 回调队列已满")
+        }
+    }
+
+    private fun logCallbackDropped(reason: String) {
+        val now = System.nanoTime()
+        while (true) {
+            val previous = lastCallbackDropLogAtNanos.get()
+            if (previous != 0L && now - previous < CALLBACK_DROP_LOG_INTERVAL_NANOS) return
+            if (lastCallbackDropLogAtNanos.compareAndSet(previous, now)) {
+                Log.w(TAG, "$reason，已丢弃网络回调 (plugin=$pluginId)")
+                return
+            }
         }
     }
 
@@ -1645,6 +1738,7 @@ class JsScriptRuntime(
             // 1) 先置关闭标志并清 loaded：此后到达的调用一律按"无结果"返回，不再投递。
             closed = true
             loaded = false
+            callbackExecutor.shutdown()
             eventScope?.cancel()
             eventScope = null
             eventChannel?.close()
@@ -1652,6 +1746,8 @@ class JsScriptRuntime(
             subscribedEvents = emptySet()
             activeSseSessions.forEach { sseHostApi?.close(it) }
             activeSseSessions.clear()
+            sseCallbackSessions.values.forEach { it.cancelled = true }
+            sseCallbackSessions.clear()
             // 回收本插件的全部 blob 句柄：句柄槽位由所有插件共享（宿主实现限 32 个），
             // 卸载后不回收就等于一个已消失的插件长期占着别人的名额。
             runCatching { httpHostApi?.releaseAllBlobs() }
@@ -1665,11 +1761,26 @@ class JsScriptRuntime(
             //    （旧实现先 engine.close() 再 shutdownNow：正在执行的调用报
             //    "Already closed"，排队中的调用被取消并被误判为超时中毒）。
             awaitIdle()
+            // closed 后待处理回调只会快速退出；正常情况下排空线程，超时则取消剩余任务。
+            val onRuntimeThread = Thread.currentThread().name.startsWith(JS_THREAD_PREFIX) ||
+                Thread.currentThread().name.startsWith(CALLBACK_THREAD_PREFIX)
+            val callbacksStopped = if (onRuntimeThread) {
+                false
+            } else {
+                try {
+                    callbackExecutor.awaitTermination(1, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    false
+                }
+            }
+            if (!callbacksStopped) callbackExecutor.shutdownNow()
             try {
                 engine.close()
             } catch (_: Exception) {
             }
             executor.shutdownNow()
+            callbackExecutor.shutdownNow()
             asyncJobExecutor.shutdownNow()
         }
     }

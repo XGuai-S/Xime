@@ -834,7 +834,13 @@ class RimeEngine {
         // 锁外等待：这期间 rimeLock 空闲，按键/候选查询正常工作
         var waited = 0L
         while (nativeIsMaintaining() && waited < DEPLOY_TIMEOUT_MS) {
-            Thread.sleep(100)
+            try {
+                Thread.sleep(100)
+            } catch (_: InterruptedException) {
+                // 中断不是维护完成：不写时间戳，让下次部署重新评估，避免误记“已部署”。
+                FileLogger.w(TAG, "deploy: 等待维护被中断（已等 ${waited}ms）")
+                return false
+            }
             waited += 100
         }
         if (nativeIsMaintaining()) {
@@ -872,7 +878,12 @@ class RimeEngine {
         // 锁外等待：期间 rimeLock 空闲，输入查询正常工作，不再「打不了字」。
         var waited = 0L
         while (nativeIsMaintaining() && waited < 180_000L) {
-            Thread.sleep(100)
+            try {
+                Thread.sleep(100)
+            } catch (_: InterruptedException) {
+                FileLogger.w(TAG, "deployIncremental: 等待维护被中断（已等 ${waited}ms）")
+                return false
+            }
             waited += 100
         }
         if (nativeIsMaintaining()) {

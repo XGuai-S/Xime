@@ -169,4 +169,20 @@ class NetworkPolicyTest {
         assertEquals("a.example.com", NetworkPolicy.extractHost("ws://a.example.com/path"))
         assertEquals("b.example.com", NetworkPolicy.extractHost("wss://b.example.com:443/path"))
     }
+
+    @Test
+    fun `lenient extract recovers scheme-less server addresses`() {
+        // WebDAV 等允许只填域名的场景：宽松提取应能拿到 host
+        assertEquals("dav.jianguoyun.com", NetworkPolicy.extractHttpHostLenient("dav.jianguoyun.com/dav"))
+        assertEquals("dav.example.com", NetworkPolicy.extractHttpHostLenient("dav.example.com:8080/dav/"))
+        assertEquals("localhost", NetworkPolicy.extractHttpHostLenient("localhost/dav"))
+        // 已带 scheme 时与 extractHttpHost 行为一致
+        assertEquals("api.openai.com", NetworkPolicy.extractHttpHostLenient("https://api.openai.com/v1"))
+        // 不像主机名的普通文本不误判
+        assertNull(NetworkPolicy.extractHttpHostLenient("just some words"))
+        assertNull(NetworkPolicy.extractHttpHostLenient("notahost"))
+        assertNull(NetworkPolicy.extractHttpHostLenient(""))
+        // 原 extractHttpHost 契约保持不变（无 scheme 仍返回 null）
+        assertNull(NetworkPolicy.extractHttpHost("dav.example.com/path"))
+    }
 }

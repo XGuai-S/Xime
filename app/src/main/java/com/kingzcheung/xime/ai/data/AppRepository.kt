@@ -3,6 +3,7 @@ package com.kingzcheung.xime.ai.data
 import android.content.Context
 import android.content.pm.PackageManager
 import android.text.InputType
+import com.kingzcheung.xime.util.FileLogger
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
 import com.google.gson.reflect.TypeToken
@@ -387,7 +388,10 @@ class AppRepository(
                 }
             }
             hydrated
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            // 原实现静默回退默认值：设置 JSON 损坏/迁移异常时，用户全部设置会无声消失，
+            // 且默认值随后可能被再次写回，用户无从排查。必须留证，便于区分"本来没设置"与"读取失败"。
+            FileLogger.e(TAG, "设置加载失败，回退默认值（原数据保留在 $KEY_SETTINGS）", e)
             secretVault.hydrateSettingsWithSecrets(AppSettings())
         }
     }
@@ -576,6 +580,7 @@ class AppRepository(
     }
 
     companion object {
+        private const val TAG = "AppRepository"
         const val PUBLIC_PREFS_NAME = "typefree_ime_prefs"
         internal const val KEY_SETTINGS = "settings_v1"
         internal const val KEY_HISTORY = "history_v1"

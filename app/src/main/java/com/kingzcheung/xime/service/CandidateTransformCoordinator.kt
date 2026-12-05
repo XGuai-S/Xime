@@ -11,6 +11,7 @@ import com.kingzcheung.xime.rime.RimeCandidate
 import com.kingzcheung.xime.rime.RimeProcessResult
 import com.kingzcheung.xime.ui.keyboard.isT9Schema
 import com.kingzcheung.xime.util.FileLogger
+import java.lang.ref.WeakReference
 
 /** 变换结果：显示候选（引擎引用 + 插件候选混合）+ 平行的上屏动作映射。 */
 internal data class CandidateTransformResult(
@@ -86,10 +87,35 @@ internal class CandidateTransformCoordinator(private val service: XimeInputMetho
         }
     }
 
-    /** 连续失败熔断标记（本会话禁用；插件重载/进程重启恢复）。 */
-    @Volatile
+    /** 熔断状态绑定当前插件实例；锁只保护状态，不包住 JS 调用。 */
+    private val circuitBreakerLock = Any()
+    private var activePluginId: String? = null
+    private var activeRuntime: WeakReference<JsScriptRuntime>? = null
     private var disabledThisSession = false
     private var consecutiveFailures = 0
+
+    private fun isRuntimeEnabled(pluginId: String, runtime: JsScriptRuntime): Boolean =
+        synchronized(circuitBreakerLock) {
+            if (activePluginId != pluginId || activeRuntime?.get() !== runtime) {
+                activePluginId = pluginId
+                activeRuntime = WeakReference(runtime)
+                disabledThisSession = false
+                consecutiveFailures = 0
+            }
+            !disabledThisSession
+        }
+
+    private fun recordOutcome(
+        pluginId: String,
+        runtime: JsScriptRuntime,
+        outcome: CandidateTransformOutcome,
+    ): Int = synchronized(circuitBreakerLock) {
+        // 旧实例的迟到结果不能改动重载后实例的计数。
+        if (activePluginId != pluginId || activeRuntime?.get() !== runtime) return@synchronized 0
+        consecutiveFailures = if (outcome is CandidateTransformOutcome.Failed) consecutiveFailures + 1 else 0
+        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) disabledThisSession = true
+        consecutiveFailures
+    }
 
     /** 对一次引擎按键结果做变换。返回 null = 不干预，调用方原样渲染。 */
     fun transformFor(result: RimeProcessResult): CandidateTransformResult? {
@@ -106,13 +132,12 @@ internal class CandidateTransformCoordinator(private val service: XimeInputMetho
         )
     }
 
-    /** 是否有已加载的 candidate_transform 插件（纯内存判读，无分配）。 */
+    /** 是否有可调用的 candidate_transform 插件（纯内存判读，同实例无分配）。 */
     private fun hasTransformPlugin(): Boolean {
-        if (disabledThisSession) return false
-        for ((_, loaded) in PluginManager.loadedPluginsFlow.value) {
-            if (loaded.pluginInfo.capabilities?.candidateTransform == true && loaded.script != null) {
-                return true
-            }
+        for ((pluginId, loaded) in PluginManager.loadedPluginsFlow.value) {
+            if (loaded.pluginInfo.capabilities?.candidateTransform != true) continue
+            val runtime = loaded.script ?: continue
+            return isRuntimeEnabled(pluginId, runtime)
         }
         return false
     }
@@ -127,7 +152,6 @@ internal class CandidateTransformCoordinator(private val service: XimeInputMetho
         engineCandidates: List<RimeCandidate>,
         asciiMode: Boolean,
     ): CandidateTransformResult? {
-        if (disabledThisSession) return null
         if (asciiMode) return null
         if (isT9Schema(service.uiState.value.currentSchemaId)) return null
         if (service.pluginEvents.isCurrentEditorSensitive) return null
@@ -140,26 +164,23 @@ internal class CandidateTransformCoordinator(private val service: XimeInputMetho
                 asciiMode = asciiMode,
             )
         )
+        val failures = recordOutcome(pluginId, runtime, outcome)
         return when (outcome) {
             is CandidateTransformOutcome.NoResponse -> {
-                consecutiveFailures = 0
                 logTransform("QWERTY", pluginId, inputText, "no-intervention", 0)
                 null
             }
             is CandidateTransformOutcome.Failed -> {
-                consecutiveFailures++
                 logTransform("QWERTY", pluginId, inputText, "failed", 0)
-                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-                    disabledThisSession = true
+                if (failures >= MAX_CONSECUTIVE_FAILURES) {
                     FileLogger.w(
                         XimeInputMethodService.TAG,
-                        "candidate_transform 连续失败 $consecutiveFailures 次，本会话禁用该插件变换"
+                        "candidate_transform 连续失败 $failures 次，本会话禁用该插件变换"
                     )
                 }
                 null
             }
             is CandidateTransformOutcome.Success -> {
-                consecutiveFailures = 0
                 val transformed = buildDisplay(outcome.items, engineCandidates)
                 logTransform("QWERTY", pluginId, inputText, "inject", transformed?.candidates?.size ?: 0)
                 transformed
@@ -176,7 +197,6 @@ internal class CandidateTransformCoordinator(private val service: XimeInputMetho
      * 短路条件同 [transform]；T9 本身不作短路（本方法即 T9 路径）。
      */
     fun transformForT9(result: RimeProcessResult): List<T9CandidateInjection>? {
-        if (disabledThisSession) return null
         if (result.isAsciiMode) return null
         if (result.inputText.isEmpty() && result.candidates.isEmpty()) return null
         if (service.pluginEvents.isCurrentEditorSensitive) return null
@@ -189,26 +209,23 @@ internal class CandidateTransformCoordinator(private val service: XimeInputMetho
                 asciiMode = result.isAsciiMode,
             )
         )
+        val failures = recordOutcome(pluginId, runtime, outcome)
         return when (outcome) {
             is CandidateTransformOutcome.NoResponse -> {
-                consecutiveFailures = 0
                 logTransform("T9", pluginId, result.inputText, "no-intervention", 0)
                 null
             }
             is CandidateTransformOutcome.Failed -> {
-                consecutiveFailures++
                 logTransform("T9", pluginId, result.inputText, "failed", 0)
-                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-                    disabledThisSession = true
+                if (failures >= MAX_CONSECUTIVE_FAILURES) {
                     FileLogger.w(
                         XimeInputMethodService.TAG,
-                        "candidate_transform(T9) 连续失败 $consecutiveFailures 次，本会话禁用该插件变换"
+                        "candidate_transform(T9) 连续失败 $failures 次，本会话禁用该插件变换"
                     )
                 }
                 null
             }
             is CandidateTransformOutcome.Success -> {
-                consecutiveFailures = 0
                 val injections = mutableListOf<T9CandidateInjection>()
                 var lastEngineAnchor: Int? = null
                 for (item in outcome.items) {
@@ -233,6 +250,7 @@ internal class CandidateTransformCoordinator(private val service: XimeInputMetho
         for ((pluginId, loaded) in PluginManager.loadedPluginsFlow.value) {
             if (loaded.pluginInfo.capabilities?.candidateTransform != true) continue
             val script = loaded.script ?: continue
+            if (!isRuntimeEnabled(pluginId, script)) return null
             // 每键命中即视为在用：这里直接遍历 loadedPluginsFlow 拿 runtime，
             // 绕过了 PluginManager.getPluginInstance 的 touchPlugin。不补这一笔，
             // 一个每键都在跑的变换插件 lastUsedAtMs 永不更新，空闲 15 分钟后

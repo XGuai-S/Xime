@@ -336,7 +336,8 @@ interface XimeSpeechExtension {
  * 文本条目：`type="text"`、`hasData=false`、`text` 为内容本身、`hash=sha256(utf8(text))`。
  *
  * **图片条目**：`type="image"`、`text=""`（**不能**据此判空，须同时看 `hasData`）、
- * `hasData=true`、`data` 为原图字节、`hash=sha256(原图字节)`、`dataName="<hash>.<ext>"`
+ * `hasData=true`、push 的 `data` 为原图字节，pull 可用 `dataBlobId` 交接宿主文件；
+ * `hash=sha256(原图字节)`、`dataName="<hash>.<ext>"`
  * （内容寻址 ⇒ 同一张图在任何设备 hash 相同，重复 PUT 幂等）。
  * 远端 blob 位置由插件自行约定（webdav 插件为 `clipboard/blobs/<dataName>`）。
  */
@@ -346,8 +347,10 @@ interface XimeClipboardProfile {
   text: string;
   hasData: boolean;
   dataName: string | null;
-  /** 附件字节（图片原图，宿主不压缩）；无附件或未下载成功为 null/undefined。 */
+  /** 附件字节（图片原图，宿主不压缩）；旧插件 pull 仍可返回此字段。 */
   data?: Uint8Array | null;
+  /** pull 的流式附件句柄；成功返回后由宿主读取并释放，不写入远程 JSON。 */
+  dataBlobId?: string | null;
   size: number;
   source: string | null;
 }
@@ -357,6 +360,8 @@ interface XimeClipboardSyncExtension {
   push(profile: XimeClipboardProfile): boolean | Promise<boolean>;
   /** 拉取远端（resolve null = 无变更/失败；可 await 网络 IO）。 */
   pull(): XimeClipboardProfile | null | Promise<XimeClipboardProfile | null>;
+  /** 宿主未能消费已返回的 profile 时调用；可清除条件拉取缓存，等待下一轮重试。 */
+  onPullError?(): void | Promise<void>;
   /** 连接测试（resolve null = 成功；字符串 = 错误消息；可 await 网络 IO）。 */
   test(): string | boolean | null | Promise<string | boolean | null>;
 }
@@ -640,7 +645,7 @@ interface XimeWs {
   sendText(text: string): Promise<boolean>;
   sendBinary(data: Uint8Array): Promise<boolean>;
   close(): Promise<void>;
-  /** 0=CONNECTING 1=OPEN 2=CLOSING 3=CLOSED */
+  /** 0=IDLE 1=CONNECTING 2=OPEN 3=CLOSED（与宿主 WsHostApiImpl 实现一致） */
   getState(): number;
 }
 
@@ -704,7 +709,7 @@ type XimeCapability =
  * 推荐先用 has(name) / capabilities 探测，再决定功能分支（优雅降级）。
  */
 interface XimeHost {
-  /** SDK 版本（如 "2.0.0"） */
+  /** SDK 版本（当前 "3.1.0"，见宿主 JsPluginContract.SDK_VERSION） */
   readonly sdkVersion: string;
   /** 探测能力是否已注入（按 manifest 声明）；等价于 capabilities.includes(name) */
   has(capability: XimeCapability): boolean;
@@ -786,6 +791,7 @@ interface XimeTestMockRequest {
   body: Uint8Array | null;
   text: string | null;
   timeoutMillis?: number;
+  transfer?: 'download';
 }
 
 interface XimeTestMockResponse {
@@ -793,6 +799,8 @@ interface XimeTestMockResponse {
   headers?: Record<string, string>;
   text?: string;
   body?: Uint8Array;
+  blobId?: string | null;
+  size?: number;
 }
 
 /** 测试环境的 mock host 控制入口：stub 注册、事件推动、调用记录断言。 */
@@ -819,6 +827,8 @@ declare const __ximeMock: {
   ): void;
   /** 已发起的 HTTP 请求记录（断言用）。 */
   httpRequests: XimeTestMockRequest[];
+  blobBytes(id: string): Uint8Array | null;
+  releasedBlobs: string[];
   /** 注册 SSE 流 stub：stream() 后按序投递 onData（data 帧）→ onDone。 */
   addSse(url: string, events: Array<{ data: string; event?: string }>): void;
   /** 向已建立的 SSE 会话手动推送一帧（plugin.sse.onData）。 */

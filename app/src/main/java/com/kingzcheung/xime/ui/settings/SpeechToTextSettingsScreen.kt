@@ -243,6 +243,8 @@ fun SpeechToTextSettingsContent(
                         onProviderSelect = { provider ->
                             val wasConfigured = provider.isConfigured
                             scope.launch(Dispatchers.IO) {
+                                // 选择 ASR 供应商是显式启用动作，registry 是生命周期加载的权威状态。
+                                if (!PluginManager.setPluginEnabled(provider.id, true)) return@launch
                                 // 单选激活：同一时间只能使用 1 个在线 ASR 插件
                                 ExtensionManager.getAllInstalledPlugins()
                                     .filter { it.category == PluginCategory.ASR && it.id != provider.id }

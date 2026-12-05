@@ -32,6 +32,7 @@ class SpeechSessionOwnershipTest {
         lateinit var manager: SpeechRecognitionManager
         val posted = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
         var results = mutableListOf<String>()
+        var partials = mutableListOf<String>()
         var errors = mutableListOf<String>()
 
         init {
@@ -44,7 +45,7 @@ class SpeechSessionOwnershipTest {
             manager = SpeechRecognitionManager(jmock(Context::class.java), handler) { backend }
             manager.setCallbacks(
                 onResult = { results += it },
-                onPartialResult = {},
+                onPartialResult = { partials += it },
                 onStateChange = {},
                 onError = { message, _ -> errors += message },
             )
@@ -60,6 +61,13 @@ class SpeechSessionOwnershipTest {
             m.isAccessible = true
             m.invoke(manager, text)
             drainMain()
+        }
+
+        fun invokePartial(text: String, drain: Boolean = true) {
+            val m = manager.javaClass.getDeclaredMethod("handlePartialResult", String::class.java)
+            m.isAccessible = true
+            m.invoke(manager, text)
+            if (drain) drainMain()
         }
 
         fun invokeError(text: String) {
@@ -80,6 +88,45 @@ class SpeechSessionOwnershipTest {
                 set(manager, value)
             }
         }
+    }
+
+    @Test
+    fun `partial from active flowing session is delivered`() {
+        val f = Fixture()
+        f.setField("activeSession", 1)
+        f.setField("audioFlowing", true)
+
+        f.invokePartial("当前会话 partial")
+
+        assertEquals(listOf("当前会话 partial"), f.partials)
+    }
+
+    @Test
+    fun `partial after cancel is not delivered`() {
+        val f = Fixture()
+        f.setField("activeSession", 1)
+        f.setField("audioFlowing", true)
+        f.manager.cancelRecognition()
+
+        f.invokePartial("取消后的 partial")
+
+        assertTrue("取消后的 partial 不得送达", f.partials.isEmpty())
+    }
+
+    @Test
+    fun `queued partial from old session is dropped after session changes`() {
+        val f = Fixture()
+        f.setField("activeSession", 1)
+        f.setField("audioFlowing", true)
+        f.invokePartial("旧会话 partial", drain = false)
+        assertTrue("partial 应先排队等待主线程", f.posted.isNotEmpty())
+
+        // 在 Handler.post 执行前切到 B；旧 partial 不得串入 B。
+        f.setField("activeSession", 2)
+        f.setField("audioFlowing", false)
+        f.drainMain()
+
+        assertTrue("跨会话排队的 partial 不得送达", f.partials.isEmpty())
     }
 
     @Test

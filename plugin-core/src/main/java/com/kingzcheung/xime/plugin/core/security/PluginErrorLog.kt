@@ -99,6 +99,18 @@ object PluginErrorLog {
     /** 去重键 → (最近时间, 累计次数)。 */
     private val recentKeys = ConcurrentHashMap<String, Pair<Long, Int>>()
 
+    /** 去重表容量上限：长期运行时插件不断产生新错误消息，不设上限会无限增长。 */
+    private const val RECENT_KEYS_MAX = 256
+
+    /** 超过上限时淘汰最旧的一半，避免每次写入都做全表扫描。 */
+    private fun trimRecentKeys(now: Long) {
+        if (recentKeys.size <= RECENT_KEYS_MAX) return
+        recentKeys.entries
+            .sortedBy { it.value.first }
+            .take(recentKeys.size - RECENT_KEYS_MAX)
+            .forEach { recentKeys.remove(it.key, it.value) }
+    }
+
     fun logError(
         pluginId: String,
         operation: String,
@@ -130,6 +142,7 @@ object PluginErrorLog {
             return
         }
         recentKeys[key] = now to 1
+        trimRecentKeys(now)
 
         Log.e(TAG, "[$pluginId] $operation: $message", throwable)
 

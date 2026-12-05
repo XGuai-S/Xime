@@ -472,6 +472,56 @@ class CalculatorEngineTest {
         assertEquals("7/2 = 3.5", engine.getCandidate())
     }
 
+    @Test
+    fun `链式计算回删至合法算式后候选恢复`() {
+        val engine = CalculatorEngine()
+        engine.handleDigit("2")
+        engine.handleOperator("+")
+        engine.handleDigit("3")
+        engine.handleOperator("*")
+        engine.handleDigit("4")
+        assertEquals("2+3*4 = 14", engine.getCandidate())
+
+        // 第一次退格：2+3*（运算符仍在，右操作数空）→ 未构成完整算式
+        engine.handleDelete()
+        assertEquals("2+3*", engine.getExpression())
+        assertNull(engine.getCandidate())
+
+        // 第二次退格：2+3（合法算式）→ isActive 须由 rawInput 重建为 true
+        engine.handleDelete()
+        assertEquals("2+3", engine.getExpression())
+        assertTrue(engine.isActive())
+        assertEquals("2+3 = 5", engine.getCandidate())
+
+        // 继续输入应追加到重建后的右操作数，而非被当作新的左操作数
+        engine.handleDigit("5")
+        assertEquals("2+35", engine.getExpression())
+        assertEquals("2+35 = 37", engine.getCandidate())
+    }
+
+    @Test
+    fun `链式计算回删至单操作数后仍可重新输入`() {
+        val engine = CalculatorEngine()
+        engine.handleDigit("1")
+        engine.handleDigit("2")
+        engine.handleOperator("+")
+        engine.handleDigit("3")
+        engine.handleOperator("*")
+        engine.handleDigit("4")
+        // 12+3*4 → 连退三次 → 12+3 → 12+ → 12
+        engine.handleDelete()
+        engine.handleDelete()
+        engine.handleDelete()
+        assertEquals("12+", engine.getExpression())
+        assertNull(engine.getCandidate())
+        engine.handleDelete()
+        assertEquals("12", engine.getExpression())
+        assertFalse(engine.isActive())
+        // 重建后运算符为空，新数字应继续追加到左操作数
+        engine.handleDigit("5")
+        assertEquals("125", engine.getExpression())
+    }
+
     // ===================== 链式计算测试 =====================
 
     @Test

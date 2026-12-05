@@ -903,6 +903,10 @@ internal class ImeKeyRouter(private val service: XimeInputMethodService) {
                     // 引擎侧清理放到 rime 队列执行（后台线程，阻塞等锁也安全）。
                     // 不能省：不 clear 的话面板里会残留组合态，下一次字母被当成续接编码。
                     postRimeJob { service.rimeEngine.clearComposition() }
+                    // 生成必须排在「拼音插入」之后：原先在 post 外同步调用，
+                    // 读到的是插入前的文本，AI 生成结果缺少刚打的拼音。
+                    service.mainHandler.post { service.triggerToolPanelGenerate() }
+                    return true
                 }
                 service.triggerToolPanelGenerate()
                 return true

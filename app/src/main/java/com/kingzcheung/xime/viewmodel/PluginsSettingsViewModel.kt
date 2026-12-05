@@ -153,25 +153,29 @@ class PluginsSettingsViewModel(application: Application) : AndroidViewModel(appl
      * prefs 那份保留：其它读取路径（如按能力取插件、备份设置页的单选）仍在用它。
      */
     fun setPluginEnabled(pluginId: String, enabled: Boolean) {
-        // prefs 同步写：UI 立即反映，且其它读取路径不受影响
-        SettingsPreferences.setPluginEnabled(context, pluginId, enabled)
-
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                // registry 是启动加载的唯一权威源，必须同步更新（内部含 flushToDisk）
-                runCatching { PluginManager.setPluginEnabled(pluginId, enabled) }
-                    .onFailure {
-                        com.kingzcheung.xime.util.FileLogger.e(
-                            "PluginsVM",
-                            "写插件注册表失败 id=$pluginId enabled=$enabled（重启后该状态会丢失）",
-                            it
-                        )
-                    }
+            val saved = withContext(Dispatchers.IO) {
+                if (!PluginManager.setPluginEnabled(pluginId, enabled)) return@withContext false
+                SettingsPreferences.setPluginEnabled(context, pluginId, enabled)
                 if (enabled) {
                     PluginManager.launchPlugin(pluginId)
-                } else {
-                    PluginManager.unloadPlugin(pluginId)
                 }
+                true
+            }
+            if (!saved) {
+                com.kingzcheung.xime.util.FileLogger.e(
+                    "PluginsVM", "保存插件启停状态失败 id=$pluginId enabled=$enabled"
+                )
+                _uiState.update { it.copy(errorMsg = "保存插件启停状态失败，请重试") }
+                return@launch
+            }
+            _uiState.update { state ->
+                state.copy(
+                    extensions = state.extensions.map {
+                        if (it.id == pluginId) it.copy(enabled = enabled) else it
+                    },
+                    errorMsg = null
+                )
             }
         }
     }

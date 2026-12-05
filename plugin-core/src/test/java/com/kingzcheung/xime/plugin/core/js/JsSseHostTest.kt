@@ -186,6 +186,7 @@ class JsSseHostTest {
             // 流事件 → JS 回调槽
             sse.listener?.onData("你好")
             sse.listener?.onData("世界")
+            awaitUntil { runtime.call("get_received") == listOf("你好", "世界") }
             val received = runtime.call("get_received") as? List<*>
             assertEquals("onData 逐条累积", listOf("你好", "世界"), received)
 
@@ -193,6 +194,9 @@ class JsSseHostTest {
             awaitUntil { runtime.call("get_done")?.toString() == "你好世界" }
             assertEquals("onDone 交付拼接文本", "你好世界", runtime.call("get_done")?.toString())
 
+            // 错误终态用独立会话验证，已自然结束的会话不能再发第二次终态。
+            sse.returnId = 101
+            assertEquals(101, (runtime.callAsync("open_stream") as Number).toInt())
             sse.listener?.onError("服务端限流")
             awaitUntil { runtime.call("get_error")?.toString() == "服务端限流" }
             assertEquals("onError 交付错误", "服务端限流", runtime.call("get_error")?.toString())

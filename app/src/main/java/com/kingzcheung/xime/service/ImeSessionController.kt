@@ -22,6 +22,12 @@ import kotlinx.coroutines.withContext
  * 方案名称/开关刷新与切换、T9 切离提交等逻辑。共享状态通过 service 引用访问。
  */
 internal class ImeSessionController(private val service: XimeInputMethodService) {
+    private val schemaRefreshGeneration = SchemaRefreshGeneration()
+
+    internal fun invalidateSchemaNameRefresh() {
+        schemaRefreshGeneration.invalidate()
+    }
+
     internal fun applyComposition(
         composition: com.kingzcheung.xime.rime.RimeComposition,
         pluginActions: List<CandidateAction> = emptyList(),
@@ -691,6 +697,7 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
 
     internal fun updateSchemaName() {
         val context = service
+        val refreshRequest = schemaRefreshGeneration.begin()
         service.serviceScope.launch(Dispatchers.IO) {
             val page = service.keyboardViewModel.page.value
             val isHandwritingMode = (page as? com.kingzcheung.xime.keyboard.KeyboardPage.Main)?.type == com.kingzcheung.xime.keyboard.MainType.HANDWRITING
@@ -727,11 +734,16 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
                 }
 
             withContext(Dispatchers.Main) {
-                service.uiState.value = service.uiState.value.copy(
-                    schemaName = name ?: currentSchemaId,
-                    currentSchemaId = currentSchemaId,
-                    schemas = schemas
-                )
+                schemaRefreshGeneration.publishIfCurrent(refreshRequest) {
+                    service.uiState.value = service.uiState.value.copy(
+                        schemaName = name ?: currentSchemaId,
+                        currentSchemaId = currentSchemaId,
+                        schemas = schemas
+                    )
+                }
+            }
+            // 开关状态读取走 rimeLock，回到按键串行队列执行，避免在主线程等锁。
+            service.keyRouter.postRimeJob {
                 refreshSchemaSwitches()
             }
         }
@@ -761,20 +773,24 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
         }
     }
 
-    /** 在引擎线程上刷新菜单栏方案开关状态。 */
-    private fun refreshSchemaSwitches() {
-        service.serviceScope.launch(service.keyProcessingDispatcher) {
-            val schemaId = service.rimeEngine.getCurrentSchema()
-            val switches = loadSchemaSwitches(schemaId)
-            withContext(Dispatchers.Main) {
-                service.uiState.value = service.uiState.value.copy(schemaSwitches = switches)
-            }
+    /**
+     * 刷新菜单栏方案开关状态。
+     *
+     * [loadSchemaSwitches] 走 `getOption`（持 rimeLock 的阻塞 JNI），不能在主线程执行；
+     * 因此本函数需在按键串行队列上调用，仅把最终状态发布切回主线程。
+     */
+    internal suspend fun refreshSchemaSwitches() {
+        val schemaId = service.rimeEngine.getCurrentSchema()
+        val switches = loadSchemaSwitches(schemaId)
+        withContext(Dispatchers.Main) {
+            service.uiState.value = service.uiState.value.copy(schemaSwitches = switches)
         }
     }
 
     /** 菜单栏方案开关点击：切换引擎选项并刷新状态。 */
     internal fun toggleSchemaSwitch(sw: com.kingzcheung.xime.viewmodel.SchemaSwitchUiState) {
-        service.serviceScope.launch(service.keyProcessingDispatcher) {
+        // 引擎选项读写是持 rimeLock 的阻塞 JNI，必须在按键串行队列上执行。
+        service.keyRouter.postRimeJob {
             if (sw.name == "ascii_mode") {
                 // 菜单中西切换 = 用户显式操作（USER_TOGGLE，会话级，不持久化）
                 service.asciiModeController.switchAscii(AsciiModeController.Reason.USER_TOGGLE)
@@ -782,14 +798,15 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
                 val newValue = !service.rimeEngine.getOption(sw.name)
                 service.rimeEngine.setOption(sw.name, newValue)
                 persistSchemaOption(sw.name, newValue)
-                service.updateUI()
+                // updateUI 直写 Compose 状态并可能同步输入框 composition：须回主线程。
+                withContext(Dispatchers.Main) { service.updateUI() }
             } else if (sw.options.isNotEmpty()) {
                 val nextIndex = (sw.currentIndex + 1) % sw.options.size
                 sw.options.forEachIndexed { i, opt ->
                     service.rimeEngine.setOption(opt, i == nextIndex)
                     persistSchemaOption(opt, i == nextIndex)
                 }
-                service.updateUI()
+                withContext(Dispatchers.Main) { service.updateUI() }
             }
             refreshSchemaSwitches()
         }

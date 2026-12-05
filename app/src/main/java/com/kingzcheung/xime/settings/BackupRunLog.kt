@@ -46,6 +46,8 @@ object BackupRunLog {
         store.clipboardSnapshot(runId, texts, images, quickSend)
     fun skippedClipboard(runId: Long) = store.skippedClipboard(runId)
     fun archiveReady(runId: Long, bytes: Long) = store.archiveReady(runId, bytes)
+    fun incrementalResult(runId: Long, uploaded: Int, skipped: Int) =
+        store.incrementalResult(runId, uploaded, skipped)
     fun dictionarySnapshotUnavailable(runId: Long) = store.dictionarySnapshotUnavailable(runId)
     fun remoteCleanupFailed(runId: Long) = store.remoteCleanupFailed(runId)
     fun finish(runId: Long, outcome: BackupRunOutcome) = store.finish(runId, outcome)
@@ -120,6 +122,16 @@ internal class BackupRunLogStore(private val clock: () -> Long = System::current
 
     fun dictionarySnapshotUnavailable(runId: Long) = update(runId) {
         it.append("自造词快照未刷新，将使用已有快照", BackupLogLevel.WARNING)
+    }
+
+    /** 文件级增量结果：无变化→跳过；有变化→已更新 N 个。 */
+    fun incrementalResult(runId: Long, uploaded: Int, skipped: Int) = update(runId) { state ->
+        val message = if (uploaded <= 0) {
+            "无变化，已跳过上传（共 $skipped 个文件均为最新）"
+        } else {
+            "已更新 $uploaded 个文件" + if (skipped > 0) "（$skipped 个无变化已跳过）" else ""
+        }
+        state.append(message, BackupLogLevel.SUCCESS)
     }
     fun remoteCleanupFailed(runId: Long) = update(runId) {
         it.append("远端历史备份整理未完成，本次上传已完成", BackupLogLevel.WARNING)

@@ -17,8 +17,8 @@
 //   push  有附件时**先 PUT blob、再 PUT 元数据**（顺序反了会留下"元数据指向缺失 blob"的悬空引用）
 //         元数据 PUT 带条件头做乐观锁：有缓存 ETag → If-Match；无 → If-None-Match: *
 //         412/409（条件不满足）= 远端被其它设备改过 → HEAD 取新 ETag 后重试一次
-//   pull  GET 元数据带 If-None-Match（304 = 无变更）；has_data 时再 GET blob（取 resp.body 字节）
-//         blob 取不到（push 中间态/网络失败）→ 清掉 ETag 并返回 null，下一轮重来
+//   pull  GET 元数据带 If-None-Match（304 = 无变更）；has_data 时流式下载 blob
+//         下载失败保留旧 ETag，宿主消费失败通过 onPullError 清缓存，下一轮重来
 //   test  HEAD bucket（签名/凭据/桶存在）→ PUT+DELETE 探针对象（真正验证写权限）
 //         → HEAD 元数据对象（报告远端是否已有内容）
 //
@@ -26,7 +26,7 @@
 //       R2 的签名 region 固定用 auto；其它服务按实际 region 填。
 //       签名里的 host 必须与 OkHttp 实际发出的 Host 头逐字节一致 ⇒ 域名一律小写、省略 scheme 默认端口
 //       （443/80）；路径里的 "."/".." 段会被 HTTP 层归一化 ⇒ 对象键与附件名直接拒绝这种段。
-// 注意：S3 单对象 PUT 上限 5GiB，宿主图片上限默认 5MB，不可能触及。
+// 注意：S3 单对象 PUT 上限 5GiB，宿主剪贴板图片上限 20MiB，不可能触及。
 //       手机系统时间与服务器偏差超过 15 分钟会得到 RequestTimeTooSkewed。
 
 import { EMPTY_PAYLOAD_SHA256, encodeS3Path, sha256Hex, signRequest } from './libs/sigv4';
@@ -382,15 +382,27 @@ async function putBlob(profile: XimeClipboardProfile): Promise<boolean> {
   }
 }
 
-// 下载附件。**必须用 resp.body**：resp.text 会按 UTF-8 解码，图片字节会被破坏且不可逆。
-async function fetchBlob(dataName: string): Promise<Uint8Array | null> {
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+async function discardBlob(blobId: string): Promise<void> {
+  try {
+    await host.http.releaseBlob(blobId);
+  } catch (e) {
+    host.logError('pull: 附件句柄释放失败 ' + errorText(e));
+  }
+}
+
+// 附件经宿主落盘，避免普通 request 的 8MiB 内联限制和 JS 堆拷贝。
+async function fetchBlob(dataName: string): Promise<XimeHttpResponse | null> {
   const req = signedRequest('GET', blobPath(dataName), {}, null, false);
   if (req === null) {
     host.logError('pull failed: 附件地址非法或未配置端点/bucket');
     return null;
   }
+  let resp: XimeHttpResponse | null = null;
+  let retained = false;
   try {
-    const resp = await host.http.request('GET', req.url, req.headers, null);
+    resp = await host.http.download('GET', req.url, req.headers);
     if (isThrottled(resp)) {
       pullSkipCount = PULL_BACKOFF_SKIPS;
       host.logError('pull failed: 附件下载限流 HTTP ' + resp.status
@@ -401,15 +413,21 @@ async function fetchBlob(dataName: string): Promise<Uint8Array | null> {
       host.logError('pull failed: GET blob ' + req.url + ' -> HTTP ' + resp.status + describeS3Error(resp));
       return null;
     }
-    const body = resp.body;
-    if (body === null || body === undefined || body.length === 0) {
-      host.logError('pull failed: 远端附件为空');
+    if (typeof resp.blobId !== 'string' || resp.blobId.trim() === ''
+      || typeof resp.size !== 'number' || !Number.isInteger(resp.size)
+      || resp.size <= 0 || resp.size > MAX_ATTACHMENT_BYTES) {
+      host.logError('pull failed: 远端附件为空、超过 20MiB 或下载句柄无效');
       return null;
     }
-    return body;
+    retained = true;
+    return resp;
   } catch (e) {
     host.logError('pull failed: 附件下载请求失败 ' + errorText(e));
     return null;
+  } finally {
+    if (!retained && resp !== null && typeof resp.blobId === 'string' && resp.blobId !== '') {
+      await discardBlob(resp.blobId);
+    }
   }
 }
 
@@ -633,10 +651,8 @@ const plugin = definePlugin({
         host.logError('pull failed: GET ' + req.url + ' -> HTTP ' + resp.status + describeS3Error(resp));
         return null;
       }
-      cacheEtag(resp);
-
-      // 解析段整体兜底：任何内部异常都不允许把这次响应的 ETag 留在缓存里——否则之后每轮
-      // 都命中 304，这条记录会被永久跳过，且不留任何"待重试"线索
+      let pendingBlobId: string | null = null;
+      let transferred = false;
       try {
         const text = resp.text;
         if (text === null || text === undefined || text === '') {
@@ -669,30 +685,23 @@ const plugin = definePlugin({
             };
             if (hasData) {
               if (profile.dataName === null || profile.dataName === '') {
-                // 远端元数据畸形（声明有附件却没有附件名）：必须清掉 ETag，否则之后的 304
-                // 会让这条坏记录被**永久跳过**（与附件下载失败同一处理）
-                host.config.remove(KEY_LAST_ETAG);
-                host.logError('pull failed: 远端声明 has_data 但没有 data_name，已清掉 ETag 待下轮重试');
+                host.logError('pull failed: 远端声明 has_data 但没有 data_name，待下轮重试');
                 return null;
               }
               if (!isSafeDataName(profile.dataName)) {
-                // data_name 是不可信输入：白名单同时挡住 "."/".." 段（会被 HTTP 层归一化路径）
-                // 与孤立代理项（encodeURIComponent 会抛 URIError 逃出本函数）
-                host.config.remove(KEY_LAST_ETAG);
                 host.logError('pull failed: 远端附件名非法（只允许 [A-Za-z0-9._-] 且不含 "."/".." 段）：'
-                  + profile.dataName + '，已清掉 ETag');
+                  + profile.dataName);
                 return null;
               }
               const blob = await fetchBlob(profile.dataName);
-              if (blob === null) {
-                // 附件还没传上来（push 先 blob 后元数据的中间态）或下载失败：清掉 ETag，
-                // 下一轮重新拉元数据再试；否则 304 会让这次失败变成永久跳过
-                host.config.remove(KEY_LAST_ETAG);
-                return null;
-              }
-              profile.data = blob;
-              host.log('pull ok: 附件 ' + profile.dataName + ' (' + blob.length + ' bytes)');
+              if (blob === null) return null;
+              pendingBlobId = blob.blobId!;
+              profile.dataBlobId = pendingBlobId;
+              profile.size = blob.size!;
+              host.log('pull ok: 附件 ' + profile.dataName + ' (' + profile.size + ' bytes)');
             }
+            cacheEtag(resp);
+            transferred = true;
             return profile;
           }
         }
@@ -707,12 +716,19 @@ const plugin = definePlugin({
           size: new TextEncoder().encode(text).length,
           source: null,
         };
+        cacheEtag(resp);
+        transferred = true;
         return plain;
       } catch (e) {
-        host.config.remove(KEY_LAST_ETAG);
-        host.logError('pull failed: 解析远端元数据异常 ' + errorText(e) + '，已清掉 ETag 待下轮重试');
+        host.logError('pull failed: 解析远端元数据异常 ' + errorText(e) + '，待下轮重试');
         return null;
+      } finally {
+        if (!transferred && pendingBlobId !== null) await discardBlob(pendingBlobId);
       }
+    },
+
+    onPullError(): void {
+      host.config.remove(KEY_LAST_ETAG);
     },
 
     // 连接测试；返回错误消息，null 表示成功

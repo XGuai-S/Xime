@@ -58,6 +58,27 @@ class PluginLifecycleManager(
     suspend fun launchPlugin(pluginId: String): Boolean =
         lockFor(pluginId).withLock { launchPluginLocked(pluginId) }
 
+    /** 在同一生命周期锁内，仅当插件启用且实例缺失时加载；不会重载已运行实例。 */
+    suspend fun ensurePluginLoaded(pluginId: String): Boolean = lockFor(pluginId).withLock {
+        withContext(Dispatchers.IO) {
+            if (loadedPlugins.containsKey(pluginId)) {
+                return@withContext pluginInstances.containsKey(pluginId)
+            }
+            if (pluginRegistry.getPluginById(pluginId)?.enabled != true) return@withContext false
+            try {
+                launchSinglePlugin(pluginId).also { ok ->
+                    if (ok) {
+                        loadedAtMs[pluginId] = SystemClock.elapsedRealtime()
+                        touchPlugin(pluginId)
+                    }
+                }
+            } catch (e: Throwable) {
+                if (loadedPlugins.containsKey(pluginId)) unloadPluginLocked(pluginId)
+                false
+            }
+        }
+    }
+
     private suspend fun launchPluginLocked(pluginId: String): Boolean = withContext(Dispatchers.IO) {
         try {
             if (loadedPlugins.containsKey(pluginId)) {
@@ -205,15 +226,23 @@ class PluginLifecycleManager(
 
         var successCount = 0
         for (plugin in enabledPlugins) {
-            if (lockFor(plugin.id).withLock { launchSinglePlugin(plugin.id) }) {
-                // 启动加载也记一次使用：否则 lastUsedAtMs 无条目（0L），而
-                // reclaimIdlePlugins 的条件是 `last > 0L`，这些插件会**永远不会被回收**，
-                // 3.4.09 新增的空闲回收对它们等于没生效。
-                loadedAtMs[plugin.id] = SystemClock.elapsedRealtime()
-                touchPlugin(plugin.id)
-                successCount++
-            } else {
-                Log.w(TAG, "Failed to load: ${plugin.id}")
+            val loadResult = loadPluginFromBatchIfEligible(
+                lock = lockFor(plugin.id),
+                isLoaded = { loadedPlugins.containsKey(plugin.id) },
+                isEnabled = { pluginRegistry.getPluginById(plugin.id)?.enabled == true },
+                load = { launchSinglePlugin(plugin.id) }
+            )
+            when (loadResult) {
+                true -> {
+                    // 启动加载也记一次使用：否则 lastUsedAtMs 无条目（0L），而
+                    // reclaimIdlePlugins 的条件是 `last > 0L`，这些插件会**永远不会被回收**，
+                    // 3.4.09 新增的空闲回收对它们等于没生效。
+                    loadedAtMs[plugin.id] = SystemClock.elapsedRealtime()
+                    touchPlugin(plugin.id)
+                    successCount++
+                }
+                false -> Log.w(TAG, "Failed to load: ${plugin.id}")
+                null -> Log.d(TAG, "Skip stale batch candidate: ${plugin.id}")
             }
         }
         Log.d(TAG, "loadEnabledPlugins completed: $successCount loaded")
@@ -328,7 +357,8 @@ class PluginLifecycleManager(
                 PluginCategory.CLIPBOARD_SYNC ->
                     JsClipboardSyncPluginAdapter(
                         runtime = loadedPlugin.script ?: return null,
-                        pluginContext = pluginContext
+                        pluginContext = pluginContext,
+                        blobStore = PluginManager.blobStoreFactory?.invoke(plugin.id)
                     )
                 PluginCategory.BACKUP ->
                     JsBackupPluginAdapter(
@@ -354,5 +384,18 @@ class PluginLifecycleManager(
             Log.e(TAG, "Failed to instantiate JS plugin ${plugin.id}", e)
             null
         }
+    }
+}
+
+internal suspend fun <T> loadPluginFromBatchIfEligible(
+    lock: Mutex,
+    isLoaded: () -> Boolean,
+    isEnabled: suspend () -> Boolean,
+    load: suspend () -> T,
+): T? = lock.withLock {
+    if (isLoaded() || !isEnabled()) {
+        null
+    } else {
+        load()
     }
 }

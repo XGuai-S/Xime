@@ -34,6 +34,7 @@ import com.kingzcheung.xime.ai.network.asr.RotatingStreamingAsrSession
 import com.kingzcheung.xime.ai.network.asr.StreamingAsrClient
 import com.kingzcheung.xime.ai.network.asr.StreamingAsrSession
 import com.kingzcheung.xime.ai.network.asr.VolcengineSaucAsrClient
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -41,6 +42,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -85,6 +87,18 @@ class AiPipelineEngine(
 ) {
 
     private val lastPrewarmedByOrigin = ConcurrentHashMap<String, Long>()
+    private val requestCancellationContext = ThreadLocal<AiRequestCancellation?>()
+
+    /** 预检专用共享客户端：短超时且复用连接池，避免每次预检新建 OkHttpClient 泄漏线程与连接。 */
+    private val warmHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun executeHttpCall(call: Call): okhttp3.Response =
+        requestCancellationContext.get()?.execute(call) ?: call.execute()
 
     /**
      * Asynchronously warms up DNS + TCP + TLS 1.3 sockets into [httpClient]'s [ConnectionPool]
@@ -142,11 +156,8 @@ class AiPipelineEngine(
 
         if (originsToWarm.isEmpty()) return@withContext
 
-        val warmClient = httpClient.newBuilder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .build()
-
+        // 复用同一个短超时客户端：每次预检都 newBuilder().build() 会持续累积各自
+        // 的 Dispatcher 线程池与 ConnectionPool（预检在每次按下麦克风时触发且从不 shutdown）。
         coroutineScope {
             originsToWarm.map { origin ->
                 async {
@@ -156,7 +167,7 @@ class AiPipelineEngine(
                             .url(origin)
                             .head()
                             .build()
-                        warmClient.newCall(req).execute().close()
+                        warmHttpClient.newCall(req).execute().close()
                     }
                 }
             }.awaitAll()
@@ -167,15 +178,11 @@ class AiPipelineEngine(
         if (url.isBlank() || isLocalEndpoint(url)) return
         val origin = EndpointResolver.extractHttpOrigin(url) ?: return
         runCatching {
-            val warmClient = httpClient.newBuilder()
-                .connectTimeout(3, TimeUnit.SECONDS)
-                .readTimeout(3, TimeUnit.SECONDS)
-                .build()
             val req = Request.Builder()
                 .url(origin)
                 .head()
                 .build()
-            warmClient.newCall(req).execute().close()
+            warmHttpClient.newCall(req).execute().close()
         }
     }
 
@@ -308,8 +315,11 @@ class AiPipelineEngine(
         chatContextScreenshotBase64: String = "",
         attitudeInstruction: String = "",
         editorDraft: String = "",
-        onStageChanged: (PipelineStage) -> Unit = {}
-    ): Result<PipelineExecutionResult> = withContext(Dispatchers.IO) {
+        onStageChanged: (PipelineStage) -> Unit = {},
+        requestCancellation: AiRequestCancellation = AiRequestCancellation(),
+    ): Result<PipelineExecutionResult> = withContext(
+        Dispatchers.IO + requestCancellationContext.asContextElement(requestCancellation)
+    ) {
         val startMs = System.currentTimeMillis()
         // 输入框文本出境前脱敏：选中文本/光标上下文/编辑框全文本来直接进入 prompt 送云端，
         // 是此前从未覆盖的隐私缺口。高危凭据（密码/证件/卡号/密钥）在此被替换成占位符。
@@ -650,6 +660,9 @@ class AiPipelineEngine(
                     )
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 协程取消必须向上传播：吞掉会让取消失效，调用方还会把失败当业务错误处理。
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -746,6 +759,9 @@ class AiPipelineEngine(
                 base64Wav = b64,
                 mimeType = uploadMime
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 取消语义不能被回退逻辑改写：原实现会抛 wsAttempt 的异常，取消被当成失败。
+            throw e
         } catch (_: Throwable) {
             wsAttempt.getOrThrow()
         } finally {
@@ -1007,8 +1023,11 @@ class AiPipelineEngine(
         explicitInstruction: String? = null,
         targetAppName: String = "",
         chatContextMessages: List<String> = emptyList(),
-        chatContextScreenshotBase64: String = ""
-    ): Result<PipelineExecutionResult> = withContext(Dispatchers.IO) {
+        chatContextScreenshotBase64: String = "",
+        requestCancellation: AiRequestCancellation = AiRequestCancellation(),
+    ): Result<PipelineExecutionResult> = withContext(
+        Dispatchers.IO + requestCancellationContext.asContextElement(requestCancellation)
+    ) {
         val startMs = System.currentTimeMillis()
         try {
             val fallbackGeminiCfg = resolveAvailableGeminiVisionConfig(settings)
@@ -1132,6 +1151,9 @@ class AiPipelineEngine(
                     diagnosticLog = diagLog
                 )
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 协程取消必须向上传播：吞掉会让取消失效，调用方还会把失败当业务错误处理。
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1222,6 +1244,9 @@ class AiPipelineEngine(
                     diagnosticLog = diagLog
                 )
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 协程取消必须向上传播：吞掉会让取消失效，调用方还会把失败当业务错误处理。
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1297,8 +1322,10 @@ class AiPipelineEngine(
         chatTopology: ChatTopology = ChatTopology(),
         targetPackageName: String = "",
         onThinkingStarted: (() -> Unit)? = null,
-        onPartialResult: ((JevCopilotResult) -> Unit)? = null
-    ): Result<Pair<JevCopilotResult, String>> = withContext(Dispatchers.IO) {
+        onPartialResult: ((JevCopilotResult) -> Unit)? = null,
+        requestCancellation: AiRequestCancellation? = null,
+    ): Result<Pair<JevCopilotResult, String>> =
+        withContext(Dispatchers.IO + requestCancellationContext.asContextElement(requestCancellation)) {
         try {
             val resolvedBottomLine = when {
                 !preTranscribedBottomLine.isNullOrBlank() -> cleanRawTranscript(preTranscribedBottomLine)
@@ -1580,6 +1607,9 @@ class AiPipelineEngine(
                 contextBeforeCursor = clippedContext
             )
             Result.success(cleaned)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 协程取消必须向上传播：吞掉会让取消失效，调用方还会把失败当业务错误处理。
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1624,6 +1654,9 @@ class AiPipelineEngine(
                 throw IOException("服务端返回模型列表为空，请检查 API Key 权限或渠道配置")
             }
             Result.success(models)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 协程取消必须向上传播：吞掉会让取消失效，调用方还会把失败当业务错误处理。
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1643,7 +1676,7 @@ class AiPipelineEngine(
             if (apiKey.isNotEmpty()) {
                 reqBuilder.header("x-goog-api-key", apiKey)
             }
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            executeHttpCall(httpClient.newCall(reqBuilder.build())).use { resp ->
                 val respText = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     throw IOException("拉取模型失败 (${resp.code}): ${extractErrorDetail(respText)}")
@@ -1667,7 +1700,7 @@ class AiPipelineEngine(
                 if (apiKey.isNotEmpty()) {
                     reqBuilder.header("Authorization", "Bearer $apiKey")
                 }
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                executeHttpCall(httpClient.newCall(reqBuilder.build())).use { resp ->
                     val respText = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         throw IOException("拉取模型失败 (${resp.code}): ${extractErrorDetail(respText)}")
@@ -1698,7 +1731,7 @@ class AiPipelineEngine(
             if (apiKey.isNotEmpty()) {
                 reqBuilder.header("Authorization", "Bearer $apiKey")
             }
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            executeHttpCall(httpClient.newCall(reqBuilder.build())).use { resp ->
                 val respText = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     throw IOException("拉取模型失败 (${resp.code}): ${extractErrorDetail(respText)}")
@@ -2052,7 +2085,7 @@ class AiPipelineEngine(
                 reqBuilder.header("Authorization", "Bearer ${config.apiKey.trim()}")
             }
 
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            executeHttpCall(httpClient.newCall(reqBuilder.build())).use { resp ->
                 return resp.code to resp.body?.string().orEmpty()
             }
         }
@@ -2091,7 +2124,7 @@ class AiPipelineEngine(
         if (config.apiKey.isNotBlank()) {
             reqBuilder.header("Authorization", "Bearer ${config.apiKey.trim()}")
         }
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        executeHttpCall(httpClient.newCall(reqBuilder.build())).use { resp ->
             val respBody = resp.body?.string().orEmpty()
             if (resp.code !in 200..299) {
                 throw IOException("STT 接口错误 (${resp.code}): ${extractErrorDetail(respBody)}")
@@ -2205,7 +2238,7 @@ class AiPipelineEngine(
                 reqBuilder.header("Authorization", "Bearer ${config.apiKey.trim()}")
             }
             val t0 = System.nanoTime()
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            executeHttpCall(httpClient.newCall(reqBuilder.build())).use { resp ->
                 if (resp.code !in 200..299 || !attemptStream) {
                     val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                     val text = resp.body?.string().orEmpty()
@@ -2450,7 +2483,7 @@ class AiPipelineEngine(
                 reqBuilder.header("x-goog-api-key", config.apiKey.trim())
             }
             val t0 = System.nanoTime()
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            executeHttpCall(httpClient.newCall(reqBuilder.build())).use { resp ->
                 if (resp.code !in 200..299 || !attemptStream) {
                     val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                     val text = resp.body?.string().orEmpty()
@@ -2580,7 +2613,7 @@ class AiPipelineEngine(
             if (config.apiKey.isNotBlank()) {
                 reqBuilder.header("Authorization", "Bearer ${config.apiKey.trim()}")
             }
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            executeHttpCall(httpClient.newCall(reqBuilder.build())).use { resp ->
                 return resp.code to resp.body?.string().orEmpty()
             }
         }

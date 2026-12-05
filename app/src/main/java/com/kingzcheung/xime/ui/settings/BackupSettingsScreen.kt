@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
@@ -35,6 +36,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -80,6 +82,7 @@ import com.kingzcheung.xime.settings.BackupRunState
 import com.kingzcheung.xime.settings.BackupRunOutcome
 import com.kingzcheung.xime.settings.BackupRunLogVisibility
 import com.kingzcheung.xime.settings.RimeExportManager
+import com.kingzcheung.xime.settings.SchemaManager
 import com.kingzcheung.xime.settings.SettingsPreferences
 import com.kingzcheung.xime.settings.SyncManager
 import kotlinx.coroutines.Dispatchers
@@ -166,6 +169,9 @@ fun BackupSettingsContent(
     var pendingRestoreEntry by remember { mutableStateOf<RemoteBackupEntry?>(null) }
     var pendingDeleteEntry by remember { mutableStateOf<RemoteBackupEntry?>(null) }
     var pendingLocalImportUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    // 自动备份周期（用户可调，覆盖 xime.yaml）
+    var autoBackupHours by remember { mutableStateOf(BackupManager.effectiveAutoBackupIntervalHours(context)) }
+    var showAutoBackupPicker by remember { mutableStateOf(false) }
 
     // 词条同步：上次时间 + 云端各设备快照（只读；合并由主动作完成）
     var lastSyncAt by remember { mutableStateOf(SettingsPreferences.getLastRimeSyncAt(context)) }
@@ -176,6 +182,33 @@ fun BackupSettingsContent(
     // 失败状态（F1）：持久化，回到本页仍能看到"上次失败 + 重试"，不再只靠 snackbar 一闪而过
     var syncError by remember { mutableStateOf(SettingsPreferences.getLastSyncError(context)) }
     var backupError by remember { mutableStateOf(SettingsPreferences.getLastBackupError(context)) }
+    // 词库方案选择：参与同步与完整备份的方案；空 = 两者都不可用
+    var enabledSchemas by remember { mutableStateOf(SchemaManager.getEnabledSchemas(context)) }
+    var selectedSchemas by remember {
+        mutableStateOf(normalizeBackupSchemaSelection(SettingsPreferences.getBackupSchemas(context), enabledSchemas))
+    }
+    fun refreshBackupSettings() {
+        val latestEnabled = SchemaManager.getEnabledSchemas(context)
+        val savedSelection = SettingsPreferences.getBackupSchemas(context)
+        val validSelection = normalizeBackupSchemaSelection(savedSelection, latestEnabled)
+        enabledSchemas = latestEnabled
+        selectedSchemas = validSelection
+        if (validSelection != savedSelection) {
+            SettingsPreferences.setBackupSchemas(context, validSelection)
+        }
+        autoBackupHours = BackupManager.effectiveAutoBackupIntervalHours(context)
+    }
+    // 页面回到前台时刷新方案列表和设置；已停用方案不应继续作为有效选择。
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        refreshBackupSettings()
+    }
+    fun toggleSchema(sid: String, selected: Boolean) {
+        val next = if (selected) selectedSchemas + sid else selectedSchemas - sid
+        selectedSchemas = next
+        SettingsPreferences.setBackupSchemas(context, next)
+    }
+    // 平时折叠，点击标题才展开选择
+    var schemesExpanded by remember { mutableStateOf(false) }
     val latestRunFailed = !backupRun.running && backupRun.outcome != null &&
         backupRun.outcome !in setOf(BackupRunOutcome.SUCCESS, BackupRunOutcome.CANCELLED)
     val displayedBackupError = if (backupRun.runId == 0L) backupError else
@@ -240,6 +273,10 @@ fun BackupSettingsContent(
 
     //词条区主动作：本机整理（引擎原生 sync）+ 已配置服务时顺带云端多设备合并
     fun runWordSync() {
+        if (selectedSchemas.isEmpty()) {
+            scope.launch { snackbar.showSnackbar("请先选择要同步的词库方案") }
+            return
+        }
         val plugin = activePlugin?.second
         busyOp = "syncAll"
         scope.launch(Dispatchers.IO) {
@@ -275,6 +312,10 @@ fun BackupSettingsContent(
 
     //备份区主动作：刷新词条快照 → 打整机完整包 → 经备份插件上云（流式，不占内存）
     fun runCloudBackup() {
+        if (selectedSchemas.isEmpty()) {
+            scope.launch { snackbar.showSnackbar("请先选择要备份的词库方案") }
+            return
+        }
         val plugin = activePlugin?.second ?: return
         runLogVisibility = runLogVisibility.show()
         busyOp = "backup"
@@ -308,6 +349,7 @@ fun BackupSettingsContent(
             withContext(Dispatchers.Main) {
                 busyOp = null
                 lastSyncAt = SettingsPreferences.getLastRimeSyncAt(context)
+                refreshBackupSettings()
                 snackbar.showSnackbar(
                     if (result.isSuccess) "恢复完成，重启应用后生效；自造词按时间戳合并（引擎未就绪时会在唤起键盘后补做）"
                     else "恢复失败：${result.exceptionOrNull()?.message}"
@@ -360,6 +402,76 @@ fun BackupSettingsContent(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // ---------- 词库方案选择（默认折叠，点击展开选择） ----------
+            val selectedNames = enabledSchemas.filter { it in selectedSchemas }
+                .map { SchemaManager.getSchemaDisplayName(context, it) ?: it }
+            SettingsSection(
+                title = "词库方案",
+                content = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { schemesExpanded = !schemesExpanded },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    if (selectedNames.isEmpty()) "未选择任何方案"
+                                    else "已选 ${selectedNames.size} 个：" + selectedNames.joinToString("、"),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (selectedSchemas.isEmpty()) {
+                                    Text(
+                                        "同步与备份暂不可用",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                            Icon(
+                                if (schemesExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                contentDescription = if (schemesExpanded) "收起" else "展开"
+                            )
+                        }
+                        if (schemesExpanded) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "选择参与「词条同步」和「完整备份」的输入方案；未选择任何方案时，同步与备份不可用。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (enabledSchemas.isEmpty()) {
+                                Text("未检测到已启用的输入方案", style = MaterialTheme.typography.bodyMedium)
+                            } else {
+                                enabledSchemas.forEach { sid ->
+                                    val name = SchemaManager.getSchemaDisplayName(context, sid) ?: sid
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { toggleSchema(sid, sid !in selectedSchemas) },
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Checkbox(
+                                            checked = sid in selectedSchemas,
+                                            onCheckedChange = { checked -> toggleSchema(sid, checked) }
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(name, style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+
             // ---------- 备份服务（词条同步与云端备份共用的通道） ----------
             SettingsSection(
                 title = "备份服务",
@@ -450,7 +562,8 @@ fun BackupSettingsContent(
                         onSync = ::runWordSync,
                         snapshotList = syncRemoteList,
                         expanded = snapshotListExpanded,
-                        onToggleExpanded = { snapshotListExpanded = !snapshotListExpanded }
+                        onToggleExpanded = { snapshotListExpanded = !snapshotListExpanded },
+                        schemesSelected = selectedSchemas.isNotEmpty()
                     )
                 }
             )
@@ -506,7 +619,8 @@ fun BackupSettingsContent(
                             if (remoteListExpanded) refreshRemoteList()
                         },
                         onRestore = { pendingRestoreEntry = it },
-                        onDelete = { pendingDeleteEntry = it }
+                        onDelete = { pendingDeleteEntry = it },
+                        schemesSelected = selectedSchemas.isNotEmpty()
                     )
                 }
             )
@@ -515,6 +629,13 @@ fun BackupSettingsContent(
             SettingsSection(
                 title = "更多",
                 content = {
+                    SettingsItem(
+                        icon = Icons.TwoTone.Sync,
+                        title = "自动备份周期",
+                        subtitle = if (autoBackupHours <= 0) "已关闭（不自动备份）" else "每 $autoBackupHours 小时自动备份一次",
+                        showArrow = true,
+                        onClick = { if (busyOp == null) showAutoBackupPicker = true }
+                    )
                     SettingsItem(
                         icon = Icons.Outlined.FileDownload,
                         title = "导入词条（快照 / 码表）",
@@ -530,7 +651,9 @@ fun BackupSettingsContent(
                         badgeText = if (busyOp == "export") "进行中" else null,
                         showArrow = true,
                         onClick = {
-                            if (busyOp == null) {
+                            if (selectedSchemas.isEmpty()) {
+                                scope.launch { snackbar.showSnackbar("请先选择要导出的词库方案") }
+                            } else if (busyOp == null) {
                                 busyOp = "export"
                                 scope.launch(Dispatchers.IO) {
                                     val result = SyncManager.exportToDownloads(context)
@@ -585,6 +708,23 @@ fun BackupSettingsContent(
                 }
             )
         }
+    }
+
+    if (showAutoBackupPicker) {
+        SettingsSingleChoiceDialog(
+            title = "自动备份周期",
+            options = listOf(0, 1, 6, 12, 24, 48).map {
+                SettingsChoiceOption(id = it.toString(), title = if (it == 0) "关闭" else "每 $it 小时")
+            },
+            selectedId = autoBackupHours.toString(),
+            onSelect = { id ->
+                showAutoBackupPicker = false
+                val h = id.toIntOrNull() ?: autoBackupHours
+                autoBackupHours = h
+                SettingsPreferences.setAutoBackupIntervalHours(context, h)
+            },
+            onDismiss = { showAutoBackupPicker = false }
+        )
     }
 
     if (showServicePicker) {
@@ -746,6 +886,7 @@ fun BackupSettingsContent(
                             withContext(Dispatchers.Main) {
                                 busyOp = null
                                 lastSyncAt = SettingsPreferences.getLastRimeSyncAt(context)
+                                refreshBackupSettings()
                                 snackbar.showSnackbar(
                                     result.fold(
                                         onSuccess = { "已从本地恢复，重启应用后生效" },
@@ -763,6 +904,9 @@ fun BackupSettingsContent(
         )
     }
 }
+
+internal fun normalizeBackupSchemaSelection(selected: Set<String>, enabled: List<String>): Set<String> =
+    selected intersect enabled.toSet()
 
 /** 云端条目行用的绝对时间（列表里要能对得上文件）；卡片状态用相对时间见 [formatRelativeTime]。 */
 private fun formatBackupTime(at: Long): String =
@@ -946,6 +1090,7 @@ private fun WordCardActions(
     snapshotList: List<RemoteBackupEntry>?,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
+    schemesSelected: Boolean,
 ) {
     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (busyOp == "syncAll") {
@@ -959,7 +1104,7 @@ private fun WordCardActions(
         }
         Button(
             onClick = onSync,
-            enabled = !blocking,
+            enabled = !blocking && schemesSelected,
             modifier = Modifier.fillMaxWidth()
         ) {
             if (busyOp == "syncAll") {
@@ -1026,7 +1171,8 @@ private fun BackupCardActions(
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     onRestore: (RemoteBackupEntry) -> Unit,
-    onDelete: (RemoteBackupEntry) -> Unit
+    onDelete: (RemoteBackupEntry) -> Unit,
+    schemesSelected: Boolean,
 ) {
     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (busyOp == "backup" || runLog.running) {
@@ -1060,7 +1206,7 @@ private fun BackupCardActions(
             Button(
                 onClick = onBackup,
                 modifier = Modifier.weight(1f),
-                enabled = !blocking && serviceReady
+                enabled = !blocking && serviceReady && schemesSelected
             ) {
                 if (busyOp == "backup") {
                     CircularProgressIndicator(

@@ -234,9 +234,12 @@ class JsTencentAsrPluginTest {
             awaitUntil { mock.closed }
             assertTrue("final 后应关闭连接", mock.closed)
 
-            // 服务端错误帧 → emitError（含错误码）
+            // 错误分支使用新会话；final 已关闭的连接不会再投递回调。
+            mock.closed = false
+            collector.error = null
+            assertTrue(runtime.callAsync("speech.start") == true)
             mock.hostListener?.onMessage("""{"code":4008,"message":"后台识别服务器音频分片等待超时","voice_id":"abc"}""")
-            awaitUntil { (collector.error ?: "").contains("4008") }
+            awaitUntil { mock.closed && (collector.error ?: "").contains("4008") }
             assertTrue("错误应上报", (collector.error ?: "").contains("4008"))
             assertTrue((collector.error ?: "").contains("音频分片等待超时"))
 

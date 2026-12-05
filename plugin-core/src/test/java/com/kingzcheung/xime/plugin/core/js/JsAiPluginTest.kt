@@ -334,6 +334,7 @@ class JsAiPluginTest {
 
             // 流式增量累积
             sse.listener?.onData("""{"choices":[{"delta":{"content":"Hello"}}]}""")
+            awaitUntil { adapter.getPanelState("你好世界").items.singleOrNull()?.text == "Hello" }
             state = adapter.getPanelState("你好世界")
             assertTrue("流式期间应 loading", state.loading)
             assertEquals("增量累积", "Hello", state.items.single().text)

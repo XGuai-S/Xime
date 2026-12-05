@@ -145,6 +145,7 @@ object JsPluginContract {
     // ---- clipboardSync ----
     const val PATH_CLIPBOARD_PUSH = "clipboardSync.push"
     const val PATH_CLIPBOARD_PULL = "clipboardSync.pull"
+    const val PATH_CLIPBOARD_ON_PULL_ERROR = "clipboardSync.onPullError"
     const val PATH_CLIPBOARD_TEST = "clipboardSync.test"
 
     // ---- backup ----

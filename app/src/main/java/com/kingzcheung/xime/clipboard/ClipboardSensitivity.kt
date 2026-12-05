@@ -28,8 +28,8 @@ import com.kingzcheung.xime.ai.privacy.LocalPiiRedactor
  */
 internal object ClipboardSensitivity {
 
-    /** 超过此长度不做内容识别：几 MB 文本逐正则跑会卡住采集线程。 */
-    private const val MAX_SCAN_CHARS = 4096
+    /** 覆盖本地剪贴板单条入库上限；更长文本无法完整扫描时按敏感处理。 */
+    internal const val MAX_FULL_SCAN_CHARS = 100_000
 
     /**
      * 文本是否含高风险凭据（密码/验证码/证件号/银行卡/密钥）。
@@ -38,13 +38,13 @@ internal object ClipboardSensitivity {
      */
     fun containsHighRiskCredential(text: String): Boolean {
         if (text.isBlank()) return false
-        // 超长文本截取头部判断：真正的凭据不会出现在几 KB 之后
-        val sample = if (text.length > MAX_SCAN_CHARS) text.substring(0, MAX_SCAN_CHARS) else text
+        // 超出本机可存储文本长度时由上述 fail-closed 兜底。
+        if (text.length > MAX_FULL_SCAN_CHARS) return true
         return try {
-            LocalPiiRedactor.containsHighRiskCredentials(sample)
+            LocalPiiRedactor.containsHighRiskCredentials(text)
         } catch (_: Throwable) {
-            // 识别本身出错时按「不敏感」处理：宁可漏标，也不能让采集链路因识别异常中断
-            false
+            // 识别本身出错时也按敏感处理：条目仍可本机粘贴，但不外发。
+            true
         }
     }
 }

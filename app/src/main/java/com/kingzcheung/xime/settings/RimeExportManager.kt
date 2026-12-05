@@ -145,6 +145,34 @@ object RimeExportManager {
             }
             val installationId = SettingsPreferences.getRimeInstallationId(context)
 
+            // 词库方案选择：未选任何方案 → 备份不可用；只备份所选方案专属词库，
+            // 全局配置与共享资源（不归属任何单一方案的文件）始终保留。
+            val selectedSchemas = SettingsPreferences.getBackupSchemas(context)
+            if (selectedSchemas.isEmpty()) {
+                runCatching { archive.delete() }
+                return Result.failure(Exception("未选择要备份的词库方案"))
+            }
+            // 统一口径（与词条同步一致）：按「方案依赖闭包」判定。
+            //  allDeps=所有已启用方案的依赖文件；selDeps=所选方案的依赖文件。
+            //  顶层文件属于某方案(在 allDeps)但不属于所选(不在 selDeps) → 排除；
+            //  共享/全局文件(不在 allDeps，如 custom_phrase/symbols/default.custom) → 始终保留。
+            val enabledSids = SchemaManager.getEnabledSchemas(context)
+            fun depsOf(sid: String): Set<String> =
+                runCatching { SchemaLayout.resolveSchemeDependencies(rimeDir, sid) }.getOrDefault(emptySet())
+            val allDeps = enabledSids.flatMap { depsOf(it) }.toSet()
+            val selDeps = enabledSids.filter { it in selectedSchemas }.flatMap { depsOf(it) }.toSet()
+            // 所选方案的文件夹名：归档(停用)方案的 schemes/<folder>/… 不备份（不在所选范围，
+            // 且这类深中文目录上传到 WebDAV 会 409，见真机日志）
+            val selectedFolders = selectedSchemas
+                .mapNotNull { runCatching { SchemaLayout.schemeFolderName(rimeDir, it) }.getOrNull() }
+                .toSet()
+            // 第二判据：文件归属（单引用=某方案独占）。被未选方案独占的顶层文件一律排除。
+            val ownerByName = SchemaLayout.resolveOwnership(rimeDir).entries
+                .filter { it.key.parentFile == rimeDir }
+                .associate { it.key.name to it.value }
+            // 自造词快照（sync/<id>/<词典>.userdb.txt）也按所选方案过滤：未选方案的词条快照不进包
+            val dictAllowed = SyncManager.schemeDictFilter(context, rimeDir)
+
             FileOutputStream(archive).use { fileOut ->
                 BackupArchiveOutputStream(BufferedOutputStream(fileOut), checkActive) { category ->
                     BackupRunLog.entryPacked(runId, category)
@@ -164,12 +192,27 @@ object RimeExportManager {
                             return@forEach
                         }
                         if (!includeRimeEntry(relativePath, installationId)) return@forEach
+                        // 未选方案的自造词快照也排除（sync/<本机id>/<词典>.userdb.txt）
+                        if (relativePath.startsWith("sync/") && relativePath.endsWith(".userdb.txt")) {
+                            val dict = relativePath.substringAfterLast('/').removeSuffix(".userdb.txt")
+                            if (!dictAllowed(dict)) return@forEach
+                        }
+                        // 双保险：①被未选方案独占(归属判据)；②属于某方案依赖但不在所选依赖(闭包判据)
+                        if (!relativePath.contains('/')) {
+                            val owner = ownerByName[relativePath]
+                            if (owner != null && owner !in selectedFolders) return@forEach
+                            if (relativePath in allDeps && relativePath !in selDeps) return@forEach
+                        }
                         zos.putNextEntry(ZipEntry(relativePath))
                         file.inputStream().use { it.copyTo(zos) }
                         zos.closeEntry()
                     }
                     archivedSchemeEntries(rimeDir, installationId).forEach { (archivePath, file) ->
                         checkActive()
+                        // 只备份所选方案的归档文件夹；停用(归档)方案的 schemes/<folder>/… 不备份，
+                        // 既符合"不选的不能备份"，也避免深中文目录上传 409（真机日志见 schemes/五笔98）。
+                        val folder = archivePath.removePrefix("schemes/").substringBefore('/')
+                        if (folder !in selectedFolders) return@forEach
                         zos.putNextEntry(ZipEntry(archivePath))
                         file.inputStream().use { it.copyTo(zos) }
                         zos.closeEntry()
@@ -470,6 +513,9 @@ object RimeExportManager {
         val path = relativePath.replace('\\', '/')
         // 派生与二进制
         if (path.startsWith("build/")) return false
+        // librime 运行期日志：无用户数据价值，且目录内含 C++ 侧创建的符号链接，
+        // 恢复事务的路径安全检查会拒绝它们 → 曾导致云端恢复 100% 失败。
+        if (path == "logs" || path.startsWith("logs/")) return false
         if (path == "default.yaml") return false
         if (path.endsWith(".bin") || path.endsWith(".gram")) return false
         if (path.endsWith(".db") || path.endsWith(".db-wal") || path.endsWith(".db-shm")) return false
@@ -492,6 +538,12 @@ object RimeExportManager {
         // buildArchiveToFile 会另外补入 schemes/ 中没有等价顶层副本的归档文件，避免
         // 未启用方案因只保存在该目录而从备份丢失；相同内容只写一份以控制包体。
         if (path == "schemes" || path.startsWith("schemes/")) return false
+        // schemes.tmp / schemes.old：可见目录迁移的临时残留（staging / old backup）。
+        // 名字不以 "schemes/" 开头，上面那条拦不到；必须显式排除，绝不把临时垃圾打进备份
+        // （真机曾堆到 30MB，若打包会白白撑大备份、恢复时也无意义）。
+        if (path == "schemes.tmp" || path.startsWith("schemes.tmp/") ||
+            path == "schemes.old" || path.startsWith("schemes.old/")
+        ) return false
         // 其余为设置/用户补丁与方案本体/资源（*.custom.yaml、xime.custom.yaml、user.yaml、
         // installation.yaml、custom_phrase.txt、symbols.yaml、方案 schema/dict、opencc/、lua/、fonts/、themes/）
         return true

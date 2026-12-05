@@ -80,6 +80,7 @@ import com.kingzcheung.xime.ai.data.PipelineMode
 import com.kingzcheung.xime.ai.data.VoiceIntentMode
 import com.kingzcheung.xime.ai.ime.ImeLogic
 import com.kingzcheung.xime.ai.network.AiPipelineEngine
+import com.kingzcheung.xime.ai.network.AiRequestCancellation
 import com.kingzcheung.xime.ai.network.PipelineStage
 import com.kingzcheung.xime.ai.network.asr.StreamingAsrSession
 import com.kingzcheung.xime.ai.ui.components.TypeFreeIcons
@@ -132,6 +133,15 @@ class XimeBubbleService :
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var pipelineJob: Job? = null
+    private var activePipelineRequestCancellation: AiRequestCancellation? = null
+
+    private fun cancelActivePipeline() {
+        activePipelineRequestCancellation?.cancel()
+        activePipelineRequestCancellation = null
+        pipelineJob?.cancel()
+        pipelineJob = null
+    }
+
     private var activeStreamingSession: StreamingAsrSession? = null
     private var feedbackResetJob: Job? = null
 
@@ -193,7 +203,7 @@ class XimeBubbleService :
         XimeBubbleController.setBubbleServiceRunning(false)
         activeStreamingSession?.cancel()
         activeStreamingSession = null
-        pipelineJob?.cancel()
+        cancelActivePipeline()
         feedbackResetJob?.cancel()
         if (::audioRecorder.isInitialized) {
             // 必须**同步**释放，不能 serviceScope.launch：cancelRecording 的第一个挂起点是
@@ -454,7 +464,7 @@ class XimeBubbleService :
         val liveSession = activeStreamingSession
         activeStreamingSession = null
         vibrate(strong = true)
-        pipelineJob?.cancel()
+        cancelActivePipeline()
         pipelineJob = serviceScope.launch {
             val stopRes = audioRecorder.stopRecording()
             demoteFromForeground()
@@ -510,26 +520,35 @@ class XimeBubbleService :
                     )
 
                     FileLogger.d("XimeBubbleService", "capsule: stop ok dur=${recorded.durationMs} speech=${recorded.hasValidSpeech} pre=${preTranscribed?.length ?: 0}")
-                    val result = aiEngine.processVoiceAudio(
-                        wavFile = recorded.wavFile,
-                        settings = settings,
-                        activeStyle = activeStyle,
-                        targetAppName = appName,
-                        selectedText = selectedText,
-                        surroundingBeforeCursor = liveSnap.surroundingBeforeCursor,
-                        intentMode = intentMode,
-                        preTranscribedText = preTranscribed,
-                        sttTailWaitMs = tailWaitMs,
-                        onStageChanged = { stage ->
-                            _phase.value = BubblePhase.Processing(
-                                when (stage) {
-                                    PipelineStage.TRANSCRIBING_STT -> "识别中…"
-                                    PipelineStage.POLISHING_LLM -> if (selectedText.isNotBlank()) "改写中…" else "润色中…"
-                                    PipelineStage.MULTIMODAL_PROCESSING -> "生成中…"
-                                }
-                            )
+                    val requestCancellation = AiRequestCancellation()
+                    activePipelineRequestCancellation = requestCancellation
+                    val result = try {
+                        aiEngine.processVoiceAudio(
+                            wavFile = recorded.wavFile,
+                            settings = settings,
+                            activeStyle = activeStyle,
+                            targetAppName = appName,
+                            selectedText = selectedText,
+                            surroundingBeforeCursor = liveSnap.surroundingBeforeCursor,
+                            intentMode = intentMode,
+                            preTranscribedText = preTranscribed,
+                            sttTailWaitMs = tailWaitMs,
+                            onStageChanged = { stage ->
+                                _phase.value = BubblePhase.Processing(
+                                    when (stage) {
+                                        PipelineStage.TRANSCRIBING_STT -> "识别中…"
+                                        PipelineStage.POLISHING_LLM -> if (selectedText.isNotBlank()) "改写中…" else "润色中…"
+                                        PipelineStage.MULTIMODAL_PROCESSING -> "生成中…"
+                                    }
+                                )
+                            },
+                            requestCancellation = requestCancellation
+                        )
+                    } finally {
+                        if (activePipelineRequestCancellation === requestCancellation) {
+                            activePipelineRequestCancellation = null
                         }
-                    )
+                    }
 
                     result.fold(
                         onSuccess = { exec ->
@@ -610,7 +629,7 @@ class XimeBubbleService :
         vibrate(strong = false)
         activeStreamingSession?.cancel()
         activeStreamingSession = null
-        pipelineJob?.cancel()
+        cancelActivePipeline()
         feedbackResetJob?.cancel()
         serviceScope.launch { audioRecorder.cancelRecording() }
         demoteFromForeground()

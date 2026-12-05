@@ -27,6 +27,21 @@ class PluginRuntimeHardeningTest {
     private val runtime by lazy {
         RepoFiles.file("plugin-core/src/main/java/com/kingzcheung/xime/plugin/core/js/JsScriptRuntime.kt").readText()
     }
+    private val extensionManager by lazy {
+        RepoFiles.file("src/main/java/com/kingzcheung/xime/plugin/ExtensionManager.kt").readText()
+    }
+    private val speechManager by lazy {
+        RepoFiles.file("src/main/java/com/kingzcheung/xime/speech/SpeechRecognitionManager.kt").readText()
+    }
+    private val speechSettings by lazy {
+        RepoFiles.file("src/main/java/com/kingzcheung/xime/ui/settings/SpeechToTextSettingsScreen.kt").readText()
+    }
+    private val lifecycleManager by lazy {
+        RepoFiles.file("plugin-core/src/main/java/com/kingzcheung/xime/plugin/core/runtime/lifecycle/PluginLifecycleManager.kt").readText()
+    }
+    private val pluginManagerRuntime by lazy {
+        RepoFiles.file("plugin-core/src/main/java/com/kingzcheung/xime/plugin/core/runtime/PluginManager.kt").readText()
+    }
 
     @Test
     fun `自动授权只扫描表单可见字段`() {
@@ -42,6 +57,21 @@ class PluginRuntimeHardeningTest {
     }
 
     @Test
+    fun `host authorization happens on explicit save rather than each keystroke`() {
+        val persistStart = configForm.indexOf("fun persist()")
+        val persistEnd = configForm.indexOf("\n    when (field.type)", persistStart)
+        assertTrue(persistStart >= 0 && persistEnd > persistStart)
+        val persistBody = configForm.substring(persistStart, persistEnd)
+        assertTrue("字段输入仍需立即保存配置", "configStore.set(key, value)" in persistBody)
+        assertFalse("逐字输入不得写入网络授权", "authorizePluginHost" in persistBody)
+
+        val saveStart = configForm.indexOf("fun saveButton()")
+        val saveEnd = configForm.indexOf("if (embedded)", saveStart)
+        assertTrue(saveStart >= 0 && saveEnd > saveStart)
+        assertTrue("用户显式点击保存时仍需授权最终配置域名", "autoAuthorizeConfiguredHosts()" in configForm.substring(saveStart, saveEnd))
+    }
+
+    @Test
     fun `实例缺失时异步补加载`() {
         val start = manager.indexOf("fun getPluginInstance(")
         assertTrue("找不到 getPluginInstance", start >= 0)
@@ -52,6 +82,43 @@ class PluginRuntimeHardeningTest {
         assertTrue("必须校验 enabled", "getPluginById(pluginId)?.enabled == true" in manager)
         // 并发保护
         assertTrue("必须有并发去重", "relaunching.putIfAbsent" in manager)
+    }
+
+    @Test
+    fun `ASR preload waits for an enabled reclaimed plugin to reload`() {
+        val idsStart = extensionManager.indexOf("fun getEnabledAsrPluginIds(")
+        assertTrue("enabled ASR ids must come from the registry", idsStart >= 0)
+        val idsBody = extensionManager.substring(idsStart).substringBefore("\n\n    fun ")
+        assertTrue("ASR ids must filter installed plugins by category", "getEnabledPluginsByCategory(context, PluginCategory.ASR)" in idsBody)
+
+        val pluginsStart = extensionManager.indexOf("fun getEnabledAsrPlugins(")
+        assertTrue(pluginsStart >= 0)
+        val pluginsBody = extensionManager.substring(pluginsStart).substringBefore("\n\n    fun ")
+        assertTrue("a missing instance should trigger the existing async recovery path", "PluginManager.getPluginInstance(pluginId)" in pluginsBody)
+
+        val backendStart = speechManager.indexOf("private fun createOnlineAsrBackend()")
+        assertTrue("online ASR backend creation must remain present", backendStart >= 0)
+        val backendBody = speechManager.substring(backendStart).substringBefore("\n    private fun ")
+        val ensureIndex = backendBody.indexOf("PluginManager.ensurePluginLoaded(resolvedId)")
+        val instanceIndex = backendBody.indexOf("PluginManager.getPluginInstance(resolvedId)")
+        assertTrue("backend preload must run off the main path and await recovery", "runBlocking" in backendBody)
+        assertTrue("must ensure-load before looking up the instance", ensureIndex >= 0 && instanceIndex > ensureIndex)
+
+        val ensureStart = lifecycleManager.indexOf("suspend fun ensurePluginLoaded(")
+        assertTrue(ensureStart >= 0)
+        val ensureBody = lifecycleManager.substring(ensureStart).substringBefore("\n    private fun ")
+        assertTrue("ensure-load must use the existing per-plugin lifecycle lock", "lockFor(pluginId).withLock" in ensureBody)
+        assertTrue("disabled plugins must not be recovered", "pluginRegistry.getPluginById(pluginId)?.enabled != true" in ensureBody)
+        assertTrue("missing enabled instances must be loaded", "launchSinglePlugin(pluginId)" in ensureBody)
+
+        assertTrue("PluginManager must expose the ensure-load wrapper", "lifecycleManager.ensurePluginLoaded(pluginId)" in pluginManagerRuntime)
+
+        val selectStart = speechSettings.indexOf("onProviderSelect = { provider ->")
+        assertTrue("ASR provider selector must exist", selectStart >= 0)
+        val selectBody = speechSettings.substring(selectStart).substringBefore("onManagePlugins =")
+        val registryEnable = selectBody.indexOf("PluginManager.setPluginEnabled(provider.id, true)")
+        val preferenceEnable = selectBody.indexOf("SettingsPreferences.setPluginEnabled(context, provider.id, true)")
+        assertTrue("explicitly selected ASR plugin must be enabled in registry before preference and launch", registryEnable >= 0 && preferenceEnable > registryEnable)
     }
 
     /** 截取 dispatchCallback 方法体（到下一个同级方法/注释块为止）。 */
@@ -66,7 +133,7 @@ class PluginRuntimeHardeningTest {
     @Test
     fun `网络回调不阻塞调用线程`() {
         val body = dispatchCallbackBody()
-        assertTrue("必须投递到执行器", "executor.execute" in body)
+        assertTrue("必须投递到专用回调执行器", "callbackExecutor.execute" in body)
         // 只看代码行，不看注释：注释里会引用旧的 future.get 写法做说明
         val codeLines = body.lineSequence()
             .map { it.substringBefore("//") }

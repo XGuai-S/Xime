@@ -230,6 +230,11 @@ interface ClipboardDao {
         if (existing != null) {
             // 复活而不是单纯刷新时间：同一内容再次复制要重新进候选栏（见 revive 注释）
             revive(existing.id, now)
+            // 存量漏标或规则升级后，命中旧普通文本行时发现新内容是敏感凭据，
+            // 必须就地升级为 sensitive，否则备份仍会导出明文。只升不降，且不碰 OTP。
+            if (type == ClipboardEntry.TYPE_SENSITIVE && existing.type == ClipboardEntry.TYPE_TEXT) {
+                markSensitive(existing.id)
+            }
             return existing.id
         }
         val newId = insert(ClipboardEntry(text = text, timestamp = now, type = type))

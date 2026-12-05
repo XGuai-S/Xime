@@ -126,3 +126,69 @@ class AutoWordCharDictSchemaFamilyTest {
         assertEquals(null, AutoWordCharDict.resolveDictName("wubi86", cfg, null))
     }
 }
+
+/**
+ * 固定方案时，其他方案词库不得影响当前方案的造词与词频。
+ *
+ * `no_auto_word_dicts` / `nofreq` 的排除集曾从「所有启用方案主词典」收集，
+ * 于是别的方案词典声明的排除项会误挡当前方案的同名词。修法：这两个集合
+ * 改为只在「当前方案词典闭包」内收集，与 schemeRootWords 查重口径一致。
+ */
+class AutoWordExcludeSetSchemeIsolationTest {
+    private val source: String = RepoFiles.mainKotlinSources
+        .single { it.name == "XimeInputMethodService.kt" }
+        .readText()
+        .replace("\r\n", "\n")
+
+    private val refresh: String = source
+        .substringAfter("private fun doRefreshSchemeDictWords()")
+        .substringBefore("private fun loadCharDictEntries(")
+
+    @Test
+    fun `exclude sets are collected only in the active-schema closure`() {
+        // 当前方案闭包的 collect（rootDicts = listOf(activeRootDict)）必须自带
+        // onDictStart + noFreq/noAutoWord 收集，而全方案 collect 不得再收集它们。
+        val activeClosure = refresh.substringAfter("rootDicts = listOf(activeRootDict)")
+        assertTrue(
+            "当前方案闭包必须解析词典的 no_auto_word/nofreq 表头标记",
+            activeClosure.contains("onDictStart = { name, headerNoFreq, headerNoAutoWord ->"),
+        )
+        assertTrue(
+            "当前方案闭包必须收集 noAutoWordWords",
+            activeClosure.contains("if (noAutoWordByDict[name] == true) noAutoWord.add(word)"),
+        )
+        assertTrue(
+            "当前方案闭包必须收集 noFreqWords",
+            activeClosure.contains("if (noFreqByDict[name] == true) noFreq.add(word)"),
+        )
+    }
+
+    @Test
+    fun `all-schema collect must not feed exclude sets`() {
+        // 全方案 collect（rootDicts = rootDictNames）只收 words；排除项的 add
+        // 只能出现在当前方案闭包那一段，否则其他方案词库会串进来。
+        val allSchemaCollect = refresh
+            .substringAfter("rootDicts = rootDictNames")
+            .substringBefore("rootDicts = listOf(activeRootDict)")
+        assertFalse(
+            "全方案 collect 不得收集 noAutoWord（会串入别的方案）",
+            allSchemaCollect.contains("noAutoWord.add(word)"),
+        )
+        assertFalse(
+            "全方案 collect 不得收集 noFreq（会串入别的方案）",
+            allSchemaCollect.contains("noFreq.add(word)"),
+        )
+    }
+
+    @Test
+    fun `recordAutoWord still gates on the isolated exclude set`() {
+        assertTrue(
+            "造词入口必须仍用隔离后的 noAutoWordWords 拦截",
+            source.contains("if (word in noAutoWordWords) return"),
+        )
+        assertTrue(
+            "词频入口必须仍用隔离后的 noFreqWords 判定",
+            source.contains("val skipWordFreq = text in noFreqWords"),
+        )
+    }
+}

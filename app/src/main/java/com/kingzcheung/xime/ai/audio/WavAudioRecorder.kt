@@ -475,7 +475,7 @@ class WavAudioRecorder(private val context: Context) {
         abandonTransientAudioFocus()
         MicCaptureGate.release(MIC_OWNER)
         synchronized(sessionLock) {
-            runCatching { activeDiskFile?.close() }
+            runCatching { activeDiskFile?.use { patchWavHeader(it, totalPcmBytesWritten) } }
             activeDiskFile = null
             totalPcmBytesWritten = 0
         }
@@ -512,6 +512,7 @@ class WavAudioRecorder(private val context: Context) {
         val outFile = getLastRecordingFile(context)
 
         val pcmSize: Int
+        var headerPatchFailed = false
         synchronized(sessionLock) {
             pcmSize = totalPcmBytesWritten
             val raf = activeDiskFile
@@ -519,15 +520,22 @@ class WavAudioRecorder(private val context: Context) {
             totalPcmBytesWritten = 0
             try {
                 if (raf != null) {
-                    if (pcmSize >= SAMPLE_RATE * 2 / 5 && duration >= 240L) {
-                        raf.seek(0L)
-                        raf.write(buildWavHeader(pcmSize, SAMPLE_RATE, 1, 16))
-                    }
+                    patchWavHeader(raf, pcmSize)
                     raf.close()
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                // 头部未补齐就返回成功，用户拿到的是声明长度错误的损坏 WAV，
+                // 表现为「录音结束但识别全是乱码/空」。必须记日志并标记失败。
+                headerPatchFailed = true
+                FileLogger.e("WavAudioRecorder", "WAV 头部回填失败，本次录音按失败处理", e)
                 runCatching { raf?.close() }
             }
+        }
+
+        if (headerPatchFailed) {
+            return@withContext Result.failure(
+                IllegalStateException("录音文件收尾失败，已按失败处理，可重新录音")
+            )
         }
 
         if (pcmSize < SAMPLE_RATE * 2 / 5 || duration < 240L) {
@@ -585,7 +593,7 @@ class WavAudioRecorder(private val context: Context) {
             MicCaptureGate.release(MIC_OWNER)
         }
         synchronized(sessionLock) {
-            runCatching { activeDiskFile?.close() }
+            runCatching { activeDiskFile?.use { patchWavHeader(it, totalPcmBytesWritten) } }
             activeDiskFile = null
             totalPcmBytesWritten = 0
         }
@@ -631,6 +639,12 @@ class WavAudioRecorder(private val context: Context) {
         private const val WHISPER_LIVE_GAIN = 3.8
         private const val SOFT_KNEE_START = 22000.0
         const val BAR_COUNT = 24
+
+        internal fun patchWavHeader(file: RandomAccessFile, pcmSize: Int) {
+            file.setLength(WAV_HEADER_BYTES.toLong() + pcmSize)
+            file.seek(0L)
+            file.write(buildWavHeader(pcmSize, SAMPLE_RATE, 1, 16))
+        }
 
         fun getLastRecordingFile(context: Context): File {
             return File(context.cacheDir, "last_typefree_voice.wav")

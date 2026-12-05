@@ -163,9 +163,21 @@ object SyncManager {
         return merged
     }
 
-    /** 合并 sync 目录下的全部快照（恢复备份时的 pending 补偿入口）。 */
-    fun mergePendingSnapshots(context: Context): Result<Int> =
-        mergeSnapshots(context, snapshotFiles(context))
+    /**
+     * 合并 sync 目录下的快照（恢复备份的后备补偿入口 / 云同步合并）。
+     *
+     * [dictAllowed] 非空时只合并所选方案的词典快照——云同步据此按「词库方案选择」过滤，
+     * 避免把未选方案（含早先从云端拉下、现已取消选择而残留在 sync 目录）的快照也并进本机词库。
+     */
+    fun mergePendingSnapshots(
+        context: Context,
+        dictAllowed: ((String) -> Boolean)? = null,
+    ): Result<Int> {
+        val files = snapshotFiles(context).filter {
+            dictAllowed == null || dictAllowed(it.name.removeSuffix(SNAPSHOT_EXTENSION))
+        }
+        return mergeSnapshots(context, files)
+    }
 
     // ---------- 打包 / 解包（纯 JVM，单测锚定） ----------
 
@@ -180,25 +192,49 @@ object SyncManager {
      *
      * @return zip 字节流；sync 目录不存在或没有快照时返回 null
      */
-    internal fun packSyncDir(rimeDir: File): ByteArray? {
+    internal fun packSyncDir(rimeDir: File, dictAllowed: ((String) -> Boolean)? = null): ByteArray? {
         val bos = ByteArrayOutputStream()
-        return if (packSyncDirToStream(rimeDir, bos) == 0) null else bos.toByteArray()
+        return if (packSyncDirToStream(rimeDir, bos, dictAllowed) == 0) null else bos.toByteArray()
     }
 
     /**
      * 流式打包 sync 目录到文件（远端推送用：包体不驻留内存）。
      * @return 写入条目数；0 表示没有快照（文件已删除）
      */
-    internal fun packSyncDirToFile(rimeDir: File, dest: File): Int {
+    internal fun packSyncDirToFile(rimeDir: File, dest: File, dictAllowed: ((String) -> Boolean)? = null): Int {
         dest.parentFile?.mkdirs()
         val count = dest.outputStream().use { out ->
-            packSyncDirToStream(rimeDir, BufferedOutputStream(out))
+            packSyncDirToStream(rimeDir, BufferedOutputStream(out), dictAllowed)
         }
         if (count == 0) dest.delete()
         return count
     }
 
-    private fun packSyncDirToStream(rimeDir: File, out: java.io.OutputStream): Int {
+    /**
+     * 同步词典过滤：未选方案的专属词典快照排除；非方案词典（系统/全局）保留。
+     * 与「词库方案选择」一致——不选的方案不能同步。
+     */
+    internal fun schemeDictFilter(context: Context, rimeDir: File): (String) -> Boolean {
+        val selected = SettingsPreferences.getBackupSchemas(context)
+        val enabled = runCatching { SchemaManager.getEnabledSchemas(context) }.getOrDefault(emptyList())
+        val all = mutableSetOf<String>()
+        val sel = mutableSetOf<String>()
+        enabled.forEach { sid ->
+            val dicts = runCatching { SchemaLayout.resolveSchemeDependencies(rimeDir, sid) }
+                .getOrDefault(emptySet())
+                .filter { it.endsWith(".dict.yaml") }
+                .map { it.removeSuffix(".dict.yaml") }
+            all += dicts
+            if (sid in selected) sel += dicts
+        }
+        return { dict -> dict !in all || dict in sel }
+    }
+
+    private fun packSyncDirToStream(
+        rimeDir: File,
+        out: java.io.OutputStream,
+        dictAllowed: ((String) -> Boolean)? = null
+    ): Int {
         val syncDir = File(rimeDir, "sync")
         if (!syncDir.isDirectory) return 0
         var count = 0
@@ -212,6 +248,10 @@ object SyncManager {
                         .startsWith("$IMPORT_DIR_PREFIX/")
                 }
                 .forEach { f ->
+                    // 只打包所选方案的词典快照（未选方案不同步）
+                    if (dictAllowed != null &&
+                        !dictAllowed(f.name.removeSuffix(SNAPSHOT_EXTENSION))
+                    ) return@forEach
                     zos.putNextEntry(ZipEntry(f.relativeTo(rimeDir).path.replace('\\', '/')))
                     f.inputStream().use { it.copyTo(zos) }
                     zos.closeEntry()
@@ -228,12 +268,12 @@ object SyncManager {
      * 含路径穿越/逃逸 baseDir 条目的包整体抛出 [SecurityException]。
      * @return 落盘文件数
      */
-    internal fun unpackArchive(baseDir: File, bytes: ByteArray): Int =
-        unpackArchiveStream(baseDir, ByteArrayInputStream(bytes))
+    internal fun unpackArchive(baseDir: File, bytes: ByteArray, dictAllowed: ((String) -> Boolean)? = null): Int =
+        unpackArchiveStream(baseDir, ByteArrayInputStream(bytes), dictAllowed)
 
     /** 文件入口（远端拉取的快照包直接流式解包，不读进内存）。 */
-    internal fun unpackArchive(baseDir: File, archive: File): Int =
-        unpackArchiveStream(baseDir, archive.inputStream())
+    internal fun unpackArchive(baseDir: File, archive: File, dictAllowed: ((String) -> Boolean)? = null): Int =
+        unpackArchiveStream(baseDir, archive.inputStream(), dictAllowed)
 
     /**
      * 规范化包内条目路径：循环剥掉 `sync/` 前缀与 `imported/<uuid>/` 暂存包装，直到稳定。
@@ -255,7 +295,11 @@ object SyncManager {
         return rel
     }
 
-    private fun unpackArchiveStream(baseDir: File, rawInput: java.io.InputStream): Int {
+    private fun unpackArchiveStream(
+        baseDir: File,
+        rawInput: java.io.InputStream,
+        dictAllowed: ((String) -> Boolean)? = null
+    ): Int {
         val canonicalBase = baseDir.canonicalPath + File.separator
         var count = 0
         var totalBytes = 0L
@@ -271,6 +315,10 @@ object SyncManager {
                 }
                 // 只落盘词库快照：其它条目既不参与合并，也不该进 sync 目录被再次打包
                 if (!rel.endsWith(SNAPSHOT_EXTENSION)) continue
+                // 只合并所选方案的词典快照（未选方案的不同步）
+                if (dictAllowed != null &&
+                    !dictAllowed(rel.substringAfterLast('/').removeSuffix(SNAPSHOT_EXTENSION))
+                ) continue
                 if (count >= MAX_SYNC_ENTRIES) {
                     throw java.io.IOException("快照包条目数超过 $MAX_SYNC_ENTRIES，已中止")
                 }
@@ -502,7 +550,7 @@ object SyncManager {
         val fileName = "Xime词库快照-$dateStr.zip"
         // 先流式打包到 cacheDir（大目录不驻留内存），再搬运到 Downloads
         val tempZip = File(context.cacheDir, fileName)
-        if (packSyncDirToFile(rimeDir, tempZip) == 0) {
+        if (packSyncDirToFile(rimeDir, tempZip, schemeDictFilter(context, rimeDir)) == 0) {
             return Result.failure(IllegalStateException("sync 目录为空，请先执行一次同步"))
         }
         return try {
@@ -528,6 +576,7 @@ object SyncManager {
      */
     suspend fun remoteSync(context: Context, plugin: BackupPlugin): Result<Int> {
         val rimeDir = File(context.filesDir, "rime")
+        val dictFilter = schemeDictFilter(context, rimeDir)
         syncNow(context).getOrElse { return Result.failure(it) }
 
         val entries = plugin.listBackups()
@@ -539,7 +588,7 @@ object SyncManager {
         for (entry in others) {
             val download = plugin.pullBackup(entry.id) ?: continue
             try {
-                unpackArchive(File(rimeDir, "sync"), download.file)
+                unpackArchive(File(rimeDir, "sync"), download.file, dictFilter)
                 pulled++
             } finally {
                 plugin.releaseBackup(download.blobId)
@@ -548,12 +597,12 @@ object SyncManager {
         if (pulled > 0) {
             // 逐个直接合并（不要求本机已有对应 .userdb：换机后本机一个用户词库都没有时，
             // librime 的 Synchronize 会把新设备的快照整个跳过），随后重导本机快照
-            mergePendingSnapshots(context).getOrElse { return Result.failure(it) }
+            mergePendingSnapshots(context, dictFilter).getOrElse { return Result.failure(it) }
         }
 
         // 推送本机包：流式打包到 cacheDir（包体不进内存），推完即删
         val snapshot = File(context.cacheDir, myName)
-        if (packSyncDirToFile(rimeDir, snapshot) == 0) {
+        if (packSyncDirToFile(rimeDir, snapshot, dictFilter) == 0) {
             return Result.failure(IllegalStateException("本地快照为空"))
         }
         val push = try {

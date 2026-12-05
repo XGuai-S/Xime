@@ -4,6 +4,7 @@ import android.content.Context
 import com.kingzcheung.xime.model.ModelRuntime
 import com.kingzcheung.xime.util.FileLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,6 +23,9 @@ object AssociationManager {
     @Volatile
     private var isInitialized = false
     private val mutex = Mutex()
+    private val stateLock = Any()
+    private var epoch = 0L
+    private var pendingRelease: CompletableDeferred<Unit>? = null
 
     @Volatile
     private var fusionEngine: NgramFusionEngine? = null
@@ -34,23 +38,31 @@ object AssociationManager {
     // 落盘专用作用域：release 之后保存任务仍要跑完，所以不能绑定任何会被取消的作用域
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    suspend fun initialize(ctx: Context): Boolean = withContext(Dispatchers.IO) {
+    suspend fun initialize(ctx: Context): Boolean = initialize(ctx, null)
+
+    private suspend fun initialize(ctx: Context, expectedEpoch: Long?): Boolean = withContext(Dispatchers.IO) {
         // 必须转成 applicationContext：本对象是进程级单例，直接持有传入的 Context
         // 会把 InputMethodService / Activity 钉在内存里（服务重建后旧实例永不回收）。
         // 应用上下文与进程同生命周期，不会泄漏。
         val appContext = ctx.applicationContext
-        context = appContext
-        if (isInitialized) {
-            FileLogger.d(TAG, "Already initialized")
-            return@withContext true
+        val initializationEpoch = synchronized(stateLock) {
+            if (expectedEpoch != null && epoch != expectedEpoch) return@withContext false
+            if (isInitialized) return@withContext true
+            context = appContext
+            epoch
         }
 
         mutex.withLock {
-            if (isInitialized) {
-                FileLogger.d(TAG, "Already initialized (in lock)")
-                return@withContext true
+            while (true) {
+                val pending = synchronized(stateLock) {
+                    if (epoch != initializationEpoch) return@withContext false
+                    if (isInitialized) return@withContext true
+                    pendingRelease
+                } ?: break
+                pending.await()
             }
-
+            var acquired = false
+            var published = false
             try {
                 val engine = NgramFusionEngine(appContext)
 
@@ -61,22 +73,30 @@ object AssociationManager {
                     releaser = { OnnxAssociationEngine.release() },
                     label = "智能联想模型"
                 )
-                val modelLoaded = ModelRuntime.load("predictive_text")
-                FileLogger.i(TAG, "ModelRuntime.load(predictive_text) result: $modelLoaded")
-
-                if (modelLoaded) {
-                    ModelRuntime.keepWarm("predictive_text")
-                    OnnxAssociationEngine.startWarmup()
+                synchronized(stateLock) {
+                    if (epoch != initializationEpoch) return@withContext false
                 }
-
+                val modelLoaded = ModelRuntime.load("predictive_text")
+                acquired = modelLoaded
+                FileLogger.i(TAG, "ModelRuntime.load(predictive_text) result: $modelLoaded")
+                synchronized(stateLock) {
+                    if (epoch != initializationEpoch) return@withContext false
+                }
                 val cacheInit = engine.initialize()
                 FileLogger.i(TAG, "NgramFusionEngine init result: $cacheInit")
 
-                // 先发布引擎，再置位 isInitialized，保证看到 true 的线程一定能拿到引擎
-                fusionEngine = engine
-                pendingRecords.set(0)
-                isInitialized = modelLoaded
-
+                synchronized(stateLock) {
+                    if (epoch != initializationEpoch) return@withContext false
+                    if (modelLoaded) {
+                        ModelRuntime.keepWarm("predictive_text")
+                        OnnxAssociationEngine.startWarmup()
+                    }
+                    // 先发布引擎，再置位 isInitialized。
+                    fusionEngine = engine
+                    pendingRecords.set(0)
+                    isInitialized = modelLoaded
+                    published = true
+                }
                 FileLogger.i(TAG, "AssociationManager initialized: model=$modelLoaded, cache=$cacheInit")
                 modelLoaded
             } catch (e: CancellationException) {
@@ -84,6 +104,12 @@ object AssociationManager {
             } catch (e: Exception) {
                 FileLogger.e(TAG, "Failed to initialize AssociationManager: ${e.message}", e)
                 false
+            } finally {
+                // release 可能早于 Runtime.load 开始；丢弃任务仍需归还迟到取得的引用。
+                if (acquired && !published) {
+                    ModelRuntime.releaseWarm("predictive_text")
+                    ModelRuntime.unload("predictive_text")
+                }
             }
         }
     }
@@ -120,20 +146,27 @@ object AssociationManager {
      */
     private suspend fun ensureReady(): Boolean {
         if (!isInitialized) {
-            val saved = context
+            val (saved, recoveryEpoch) = synchronized(stateLock) { context to epoch }
             if (saved == null) {
                 FileLogger.w(TAG, "Context is null, cannot initialize")
                 return false
             }
-            if (!initialize(saved)) {
+            if (!initialize(saved, recoveryEpoch)) {
                 FileLogger.e(TAG, "Initialization failed, returning empty list")
                 return false
             }
         }
 
         if (!OnnxAssociationEngine.isInitialized()) {
+            val reloadEpoch = synchronized(stateLock) { epoch }
             val reloaded = mutex.withLock {
-                OnnxAssociationEngine.isInitialized() || ModelRuntime.load("predictive_text")
+                synchronized(stateLock) {
+                    if (!isInitialized || epoch != reloadEpoch || pendingRelease != null) return@withLock false
+                }
+                val loaded = OnnxAssociationEngine.isInitialized() || ModelRuntime.load("predictive_text")
+                val current = synchronized(stateLock) { isInitialized && epoch == reloadEpoch }
+                if (loaded && !current) ModelRuntime.unload("predictive_text")
+                loaded && current
             }
             if (!reloaded) {
                 FileLogger.e(TAG, "Reload predictive_text failed after service reclaim")
@@ -165,18 +198,23 @@ object AssociationManager {
     fun isInitialized(): Boolean = isInitialized
 
     fun release() {
-        // 以运行时的真实状态为准：初始化中断或 binder 失联时，本地标记可能已过期
-        isInitialized = false
-        context = null
-        ModelRuntime.releaseWarm("predictive_text")
-
-        val engine = fusionEngine
-        fusionEngine = null
-        if (engine != null) {
-            ioScope.launch { engine.saveCache() }
+        val (engine, pending) = synchronized(stateLock) {
+            epoch++
+            isInitialized = false
+            context = null
+            if (pendingRelease != null) return
+            val pending = CompletableDeferred<Unit>().also { pendingRelease = it }
+            (fusionEngine.also { fusionEngine = null }) to pending
         }
-        if (ModelRuntime.isLoaded("predictive_text")) {
+        try {
+            ModelRuntime.releaseWarm("predictive_text")
             ModelRuntime.unload("predictive_text")
+            if (engine != null) ioScope.launch { engine.saveCache() }
+        } finally {
+            synchronized(stateLock) {
+                if (pendingRelease === pending) pendingRelease = null
+            }
+            pending.complete(Unit)
         }
     }
 }

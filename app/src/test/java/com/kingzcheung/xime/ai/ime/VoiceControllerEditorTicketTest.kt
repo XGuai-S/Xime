@@ -152,10 +152,14 @@ class VoiceControllerEditorTicketTest {
             "chatScreenshotJob?.cancel()",
             "jevInferenceJob?.cancel()",
             "askAiJob?.cancel()",
-            "activePipelineJob?.cancel()",
+            "cancelActivePipelineJob()",
             "abortActiveStreamingSession()",
         ).forEach { expected ->
             assertTrue("dispose 必须清理 $expected", dispose.contains(expected))
         }
+        val cancelPipeline = source.substringAfter("private fun cancelActivePipelineJob() {")
+            .substringBefore("private suspend fun")
+        assertTrue("pipeline helper 必须取消网络请求", cancelPipeline.contains("activePipelineRequestCancellation?.cancel()"))
+        assertTrue("pipeline helper 必须取消 Job", cancelPipeline.contains("activePipelineJob?.cancel()"))
     }
 }

@@ -88,4 +88,29 @@ object NetworkPolicy {
         if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return null
         return extractHost(trimmed)
     }
+
+    /**
+     * 宽松版：[extractHttpHost] 的补充，用于从「插件配置里用户填写的服务器地址」提取域名。
+     *
+     * 背景（真机反馈）：WebDAV 备份插件允许用户只填 `dav.jianguoyun.com/dav`（不带 scheme，
+     * 插件内部会自动补 https://）。但 [extractHttpHost] 只认带 `http(s)://` 的串，
+     * 于是这类填法提取不到域名 → 保存/测试时无法自动授权 → 联网被 NetworkPolicy 拒绝，
+     * 表现为「配置好了点『测试连接』就报错」。这里对「像主机名」的无 scheme 值补 https:// 再解析。
+     *
+     * 保守约束（避免把任意文本字段误当域名）：含空白 → null；去掉路径后必须含 '.'（域名）
+     * 或是 localhost / `[` 开头（IPv6 字面量），否则 null。不改 [extractHttpHost] 的既有契约。
+     */
+    fun extractHttpHostLenient(value: String): String? {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return extractHost(trimmed)
+        if (trimmed.any { it.isWhitespace() }) return null
+        val hostOnly = trimmed.substringBefore('/').substringBefore('?')
+        if (hostOnly.isEmpty()) return null
+        val looksLikeHost = hostOnly.contains('.') ||
+            hostOnly.equals("localhost", ignoreCase = true) ||
+            hostOnly.startsWith("[")
+        if (!looksLikeHost) return null
+        return extractHost("https://" + trimmed)
+    }
 }

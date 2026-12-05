@@ -215,13 +215,20 @@ class JsVolcAsrPluginTest {
             awaitUntil { mock.closed }
             assertTrue("final 后应关闭连接", mock.closed)
 
-            // 服务端错误帧 → emitError
+            // 错误分支使用新会话；final 已关闭的连接不会再投递回调。
+            mock.closed = false
+            collector.error = null
+            assertTrue(runtime.callAsync("speech.start") == true)
             mock.hostListener?.onBinary(serverError(45000001, "auth failed"))
-            awaitUntil { (collector.error ?: "").contains("45000001") }
+            awaitUntil { mock.closed && (collector.error ?: "").contains("45000001") }
             assertTrue("错误应上报", (collector.error ?: "").contains("45000001"))
 
-            // stop → 发送最后一包标记（flags=0x3 NEG_WITH_SEQUENCE，seq 取负）
+            // stop 在独立新会话中发送最后一包（flags=0x3，seq 取负）。
+            mock.closed = false
+            assertTrue(runtime.callAsync("speech.start") == true)
+            mock.sentBinaries.clear()
             mock.hostListener?.onOpen()
+            awaitUntil { mock.sentBinaries.isNotEmpty() }
             mock.sentBinaries.clear()
             runtime.callAsync("speech.stop")
             awaitUntil { mock.sentBinaries.isNotEmpty() }

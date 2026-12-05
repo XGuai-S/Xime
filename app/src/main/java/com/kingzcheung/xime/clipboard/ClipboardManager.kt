@@ -96,13 +96,8 @@ class ClipboardManager private constructor(private val context: Context) {
         /** emoji_cache 总量上限（64MB）。 */
         private const val EMOJI_CACHE_MAX_BYTES = 64L * 1024 * 1024
 
-        /**
-         * 同步导入图片的**绝对**上限 = 设置允许的最大单张（1–20MB 的最大值）。
-         *
-         * 远端设备可能把单张上限调到比本机大，按本机上限拒收会让同步"看起来成功但没内容"；
-         * 因此导入只用这个绝对上限兜底，不跟随本机的「单张最大体积」。
-         */
-        private val SYNC_IMPORT_MAX_BYTES: Long =
+        /** 图片同步发送与接收共用的绝对上限 = 设置允许的最大单张（1–20MB 的最大值）。 */
+        internal val SYNC_IMAGE_HARD_MAX_BYTES: Long =
             SettingsPreferences.CLIPBOARD_IMAGE_MAX_MB_RANGE.last * 1024L * 1024L
 
         @Volatile
@@ -131,11 +126,14 @@ class ClipboardManager private constructor(private val context: Context) {
         val dir = File(context.cacheDir, "emoji_cache")
         val files = dir.listFiles()?.filter { it.isFile } ?: return
         if (files.isEmpty()) return
+        // 系统剪贴板仍指向的缓存副本不能删：删掉后粘贴方拿到失效 URI，表现为「粘贴失败」。
+        val protectedCache = selfClipboardCachePath
         val now = System.currentTimeMillis()
         var total = files.sumOf { it.length() }
         var removed = 0
         val ordered = files.sortedBy { it.lastModified() }
         for (file in ordered) {
+            if (protectedCache != null && file.absolutePath == protectedCache) continue
             val expired = now - file.lastModified() > EMOJI_CACHE_MAX_AGE_MS
             if (!expired && total <= EMOJI_CACHE_MAX_BYTES) break
             val length = file.length()
@@ -164,6 +162,10 @@ class ClipboardManager private constructor(private val context: Context) {
      */
     @Volatile
     private var selfClipboardImagePath: String? = null
+
+    /** 系统剪贴板当前指向的 `emoji_cache` 副本绝对路径；启动清理必须跳过它。 */
+    @Volatile
+    private var selfClipboardCachePath: String? = null
 
     private val clipboardListener = AndroidClipboardManager.OnPrimaryClipChangedListener {
         // 回调即代表剪贴板变了；即使随后因后台限制读不到内容，这个事实也要留给补采用。
@@ -195,7 +197,7 @@ class ClipboardManager private constructor(private val context: Context) {
     private var selfWrittenUntilMs: Long = 0L
 
     /** 单条文本剪贴板入库上限（字符）。超长内容（日志/JSON）不入库。 */
-    private val MAX_TEXT_CHARS = 100_000
+    private val MAX_TEXT_CHARS = ClipboardSensitivity.MAX_FULL_SCAN_CHARS
 
     /**
      * 本次 [readClipboard] 的触发来源。
@@ -529,7 +531,7 @@ class ClipboardManager private constructor(private val context: Context) {
      * 与本地采集路径的**刻意差异**：
      * - **不按本机「单张最大体积」拒收**：远端设备的上限可能更大（1–20MB 可调），
      *   按本机上限拒收会表现为"同步成功但什么都没发生"；这里只用绝对上限
-     *   [SYNC_IMPORT_MAX_BYTES]（设置允许的最大值）兜底。
+     *   [SYNC_IMAGE_HARD_MAX_BYTES]（设置允许的最大值）兜底。
      * - 类型以**字节魔数**为准，`dataName` 的扩展名只作兜底（远端文件名不可当凭据）。
      * - 不做最长边拒收：超限图在源设备上已按同一规则处理过，这里再拒会让两台设备行为不一致；
      *   展示侧的内存上限由 Coil 的显式解码方框保证（见 `ui/ClipboardImageRequests.kt`）。
@@ -542,7 +544,7 @@ class ClipboardManager private constructor(private val context: Context) {
      */
     suspend fun importImageFromSync(data: ByteArray, dataName: String?): String? {
         if (data.isEmpty()) return null
-        if (data.size.toLong() > SYNC_IMPORT_MAX_BYTES) {
+        if (data.size.toLong() > SYNC_IMAGE_HARD_MAX_BYTES) {
             Log.w(TAG, "Synced image exceeds hard cap (${data.size} bytes), skipped")
             return null
         }
@@ -554,10 +556,10 @@ class ClipboardManager private constructor(private val context: Context) {
             }
         val (width, height) = decodeBounds(data)
         val limits = ImageLimits(
-            maxBytes = SYNC_IMPORT_MAX_BYTES,
+            maxBytes = SYNC_IMAGE_HARD_MAX_BYTES,
             maxEdge = ClipboardImageStore.MAX_IMAGE_EDGE,
             maxCount = ClipboardImageStore.MAX_IMAGES,
-            maxTotalBytes = maxOf(ClipboardImageStore.MAX_TOTAL_BYTES, SYNC_IMPORT_MAX_BYTES),
+            maxTotalBytes = maxOf(ClipboardImageStore.MAX_TOTAL_BYTES, SYNC_IMAGE_HARD_MAX_BYTES),
         )
         val relativePath = addImage(
             bytes = data,
@@ -680,6 +682,7 @@ class ClipboardManager private constructor(private val context: Context) {
 
     private fun clearSelfClipboardImage() {
         selfClipboardImagePath = null
+        selfClipboardCachePath = null
     }
 
     private val database = ClipboardDatabase.getInstance(context)
@@ -1477,10 +1480,19 @@ class ClipboardManager private constructor(private val context: Context) {
                 if (!cacheDir.exists()) {
                     cacheDir.mkdirs()
                 }
-                val cacheFile = File(cacheDir, imageFile.name)
-                FileInputStream(imageFile).use { input ->
-                    cacheFile.outputStream().use { output ->
-                        input.copyTo(output)
+                // 内容寻址：同名不同内容的图片（各 emoji 包里的 1.png 很常见）曾互相覆盖，
+                // 系统剪贴板 URI 仍指向该路径 → 粘贴出另一张图。
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(imageFile.readBytes())
+                    .joinToString("") { "%02x".format(it) }
+                val extension = imageFile.extension.lowercase()
+                val fileName = if (extension.isEmpty()) digest else "$digest.$extension"
+                val cacheFile = File(cacheDir, fileName)
+                if (!cacheFile.exists() || cacheFile.length() != imageFile.length()) {
+                    FileInputStream(imageFile).use { input ->
+                        cacheFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
                     }
                 }
                 cacheFile
@@ -1501,13 +1513,14 @@ class ClipboardManager private constructor(private val context: Context) {
             androidClipboardManager.setPrimaryClip(clip)
 
             // 只有共享原文件（files/clipboard_images）时才需要淘汰保护；
-            // cache 副本不受图片配额约束，无需保护
-            // MediaStore 中转文件由 MediaBridge 的 TTL 自动清理，不进 files 淘汰保护集
+            // MediaStore 中转文件由 MediaBridge 的 TTL 自动清理，不进 files 淘汰保护集。
+            // cache 副本不受图片配额约束，但启动清理会删它 —— 记下路径让 sweep 跳过。
             selfClipboardImagePath = if (shareCacheCopy || useMediaStoreUri) {
                 null
             } else {
                 ClipboardImageStore.relativePathOf(context.filesDir, sharedFile)
             }
+            selfClipboardCachePath = if (shareCacheCopy) sharedFile.absolutePath else null
 
             true
         } catch (e: Exception) {

@@ -18,11 +18,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 object PluginManager {
 
     private const val TAG = "PluginManager"
+
+    /** [awaitInitialization] 的兜底等待上限：初始化抛异常时不再永久挂起。 */
+    private const val INIT_TIMEOUT_MS = 10_000L
 
     fun interface PluginConfigStoreFactory {
         fun create(application: Application, pluginId: String): PluginConfigStore
@@ -196,12 +200,24 @@ object PluginManager {
 
     suspend fun awaitInitialization() {
         if (isInitialized) return
-        initStateFlow.first { it == InitState.INITIALIZED }
+        // initialize() 可能在构造框架上下文/生命周期管理器时抛异常，此时 initState
+        // 会永远停在 INITIALIZING，无超时的 first{} 会让等待方永久挂起。
+        // 用超时兜底：未就绪时返回，由调用方按“未初始化”降级处理。
+        withTimeoutOrNull(INIT_TIMEOUT_MS) {
+            initStateFlow.first { it == InitState.INITIALIZED }
+        }
     }
 
     suspend fun launchPlugin(pluginId: String): Boolean {
         val result = requireContext().lifecycleManager.launchPlugin(pluginId)
         requireContext().lifecycleManager.touchPlugin(pluginId)
+        updateFlows()
+        return result
+    }
+
+    /** 确保启用的插件已有运行实例；缺失时加载，已运行时不重复重载。 */
+    suspend fun ensurePluginLoaded(pluginId: String): Boolean {
+        val result = requireContext().lifecycleManager.ensurePluginLoaded(pluginId)
         updateFlows()
         return result
     }
@@ -314,11 +330,10 @@ object PluginManager {
 
     suspend fun setPluginEnabled(pluginId: String, enabled: Boolean): Boolean {
         return try {
-            val pluginInfo = requireContext().pluginRegistry.getPluginById(pluginId) ?: return false
+            val registry = requireContext().pluginRegistry
+            val pluginInfo = registry.getPluginById(pluginId) ?: return false
             if (pluginInfo.enabled == enabled) return true
-            val updatedPluginInfo = pluginInfo.copy(enabled = enabled)
-            requireContext().pluginRegistry.updatePlugin(updatedPluginInfo)
-            requireContext().pluginRegistry.flushToDisk()
+            if (!registry.setPluginEnabled(pluginId, enabled)) return false
             if (!enabled) {
                 // 禁用时同步卸载运行中实例，避免插件继续后台运行（网络会话/剪贴板监听）
                 unloadPlugin(pluginId)

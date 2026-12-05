@@ -116,6 +116,42 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn built_package_contains_the_declared_entry() {
+        use std::io::Read;
+
+        let root = temp_dir("declared-entry");
+        for (index, entry) in ["custom-entry.js", "plugin", "test.js", "main.js"].iter().enumerate() {
+            let source = root.join(format!("plugin-{index}"));
+            std::fs::create_dir_all(&source).unwrap();
+            let manifest_text = format!(
+                "// keep this comment\n{{\"id\":\"demo\",\"version\":\"1.0.0\",\"type\":\"tool\",\"entry\":\"{entry}\"}}\n"
+            );
+            std::fs::write(source.join("manifest.json"), &manifest_text).unwrap();
+            std::fs::write(source.join("main.ts"), "export default definePlugin({ marker: 'packed' });").unwrap();
+            let outcome = crate::build::build_plugin(&source, &root.join("out"), true).await.unwrap();
+            let xipk = pack_plugin(&outcome.out_dir, &outcome.manifest, &root.join("release")).unwrap();
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(xipk).unwrap()).unwrap();
+            let mut archived_manifest = String::new();
+            archive.by_name("manifest.json").unwrap().read_to_string(&mut archived_manifest).unwrap();
+            assert_eq!(archived_manifest, manifest_text);
+            let manifest: Manifest = json5::from_str(&archived_manifest).unwrap();
+            let mut script = String::new();
+            archive.by_name(&manifest.entry).unwrap().read_to_string(&mut script).unwrap();
+            let runtime = rquickjs::Runtime::new().unwrap();
+            let context = rquickjs::Context::full(&runtime).unwrap();
+            context.with(|ctx| {
+                ctx.eval::<(), _>(script).unwrap();
+                assert_eq!(ctx.eval::<String, _>("globalThis.plugin.marker").unwrap(), "packed");
+            });
+            assert!(!archive.file_names().any(|name| name.ends_with(".ts") || name.starts_with(".xipm-test/")));
+            if *entry != "main.js" {
+                assert!(archive.by_name("main.js").is_err());
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// M10：打包失败时旧包必须保留（不能被提前删除）。
     #[cfg(unix)]
     #[test]

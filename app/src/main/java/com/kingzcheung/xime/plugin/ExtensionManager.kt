@@ -242,14 +242,14 @@ object ExtensionManager {
         }
     }
 
-    fun getEnabledAsrPlugins(context: Context): List<Pair<String, AsrPlugin>> {
-        return getAsrPlugins().mapNotNull { plugin ->
-            val pluginId = getPluginId(plugin)
-            if (pluginId.isNotEmpty() && SettingsPreferences.isPluginEnabled(context, pluginId)) {
-                Pair(pluginId, plugin)
-            } else null
+    fun getEnabledAsrPluginIds(context: Context): List<String> =
+        getEnabledPluginsByCategory(context, PluginCategory.ASR).map { it.id }
+
+    fun getEnabledAsrPlugins(context: Context): List<Pair<String, AsrPlugin>> =
+        getEnabledAsrPluginIds(context).mapNotNull { pluginId ->
+            val plugin = PluginManager.getPluginInstance(pluginId) as? AsrPlugin ?: return@mapNotNull null
+            pluginId to plugin
         }
-    }
 
     fun getClipboardSyncPlugins(): List<ClipboardSyncPlugin> {
         val all = PluginManager.getAllPluginInstances()
@@ -315,7 +315,7 @@ object ExtensionManager {
                 pluginId
             )
             store.keys()
-                .mapNotNull { key -> store.get(key)?.let { NetworkPolicy.extractHttpHost(it) } }
+                .mapNotNull { key -> store.get(key)?.let { NetworkPolicy.extractHttpHostLenient(it) } }
                 .distinct()
         } catch (e: Exception) {
             Log.e(TAG, "getConfiguredNetworkHosts failed for $pluginId", e)

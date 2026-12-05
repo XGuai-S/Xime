@@ -31,6 +31,7 @@ import kotlinx.coroutines.withContext
  */
 internal class ImeSchemaController(private val service: XimeInputMethodService) {
     internal fun reloadConfig() {
+        service.sessionController.invalidateSchemaNameRefresh()
 
         service.mainHandler.post {
             // 与输入法界面里其它 Toast 完全一致：Service 上下文 + LENGTH_SHORT。
@@ -100,6 +101,13 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
                 if (deployed) {
                     service.rimeEngine.endSession()
                     service.rimeEngine.ensureSession(60_000L)
+                    // 部署只重编 librime 产物（table.bin/prism.bin/反查等），但造词单字码基底
+                    // schemeCharCodes 与方案词条闭包（schemeRootWords 等）是 Kotlin 内存表，
+                    // 由 refreshSchemeDictWords 从词典文件解析。此前这里漏了重载 → 用户改单字
+                    // 词库（如 Flypy_char.dict.yaml）后点「部署方案」，产物更新了但内存基底仍是
+                    // 旧码，造词/去重继续用旧数据，必须切一次输入框（触发 onStartInput）才恢复。
+                    // 这里强制重载一次，部署后即时生效。
+                    service.refreshSchemeDictWords(force = true)
                 }
                 val availableSchemas = service.rimeEngine.getAvailableSchemas()
                 
@@ -118,10 +126,12 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
                 ) ?: currentSchemaId
 
                 withContext(Dispatchers.Main) {
+                    service.sessionController.invalidateSchemaNameRefresh()
                     service.uiState.value = service.uiState.value.copy(
                         schemaName = schemaName,
                         currentSchemaId = currentSchemaId,
                     )
+                    service.sessionController.updateSchemaName()
                     service.updateUI()
                     android.widget.Toast.makeText(
                         service, "方案部署完成", android.widget.Toast.LENGTH_SHORT
@@ -154,12 +164,14 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
             }
             val savedSchema = SettingsPreferences.getCurrentSchema(service)
             applyPageSizeSetting(savedSchema)
+            service.sessionController.invalidateSchemaNameRefresh()
             service.rimeEngine.switchSchema(savedSchema)
             val currentSchemaId = service.rimeEngine.getCurrentSchema()
             service.uiState.value = service.uiState.value.copy(
                 schemaName = SchemaManager.getSchemaDisplayName(service, currentSchemaId) ?: currentSchemaId,
                 currentSchemaId = currentSchemaId,
             )
+            service.sessionController.updateSchemaName()
             service.updateUI()
         } catch (e: Exception) {
             FileLogger.e(XimeInputMethodService.TAG, "Failed to deploy schema", e)
@@ -308,6 +320,7 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
                 service.startActivity(intent)
                 return
             }
+            service.sessionController.invalidateSchemaNameRefresh()
             SettingsPreferences.setCurrentSchema(service, schemaId)
             service.keyboardViewModel.switchMain(com.kingzcheung.xime.keyboard.MainType.HANDWRITING)
             // 手写模型按"用键盘时加载"管理：切到手写方案即展示手写键盘，
@@ -316,9 +329,20 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
             service.sessionController.updateSchemaName()
             return
         }
+        service.sessionController.invalidateSchemaNameRefresh()
         // 切离手写方案时释放手写引擎
         com.kingzcheung.xime.handwriting.HandwritingEngine.release()
         service.keyboardViewModel.switchMain(com.kingzcheung.xime.keyboard.MainType.FULL)
+        // 本入口由 Compose 主线程直接调用；applyPageSizeSetting/switchSchema/setOption
+        // 全是持 rimeLock 的阻塞 JNI。部署或长编译持锁期间在主线程同步等待会 ANR，
+        // 因此整段引擎操作投递到按键串行队列，主线程只留 UI 收尾（与 deploy 同款）。
+        service.keyRouter.postRimeJob {
+            switchSchemaOnEngineThread(schemaId)
+        }
+    }
+
+    /** [switchSchema] 的引擎段：在 key 串行队列（keyProcessingDispatcher）上执行。 */
+    private suspend fun switchSchemaOnEngineThread(schemaId: String) {
         try {
             SettingsPreferences.setCurrentSchema(service, schemaId)
             // 用户自定义候选词数：先写 custom.yaml 再切方案，Rime 会自动加载
@@ -333,13 +357,20 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
                     // 语义路由，候选栏可能一直 IDLE。
                     val current = service.rimeEngine.getCurrentSchema()
                     if (current.isNotEmpty()) {
-                        service.keyboardViewModel.dispatch(
-                            com.kingzcheung.xime.ui.keyboard.KeyboardDispatchAction.AsciiModeChanged(
-                                service.rimeEngine.isAsciiMode(), current
+                        withContext(Dispatchers.Main) {
+                            service.keyboardViewModel.dispatch(
+                                com.kingzcheung.xime.ui.keyboard.KeyboardDispatchAction.AsciiModeChanged(
+                                    service.rimeEngine.isAsciiMode(), current
+                                )
                             )
-                        )
+                            Toast.makeText(service, "词库部署中，请稍后再切换方案", Toast.LENGTH_SHORT).show()
+                        }
+                        service.sessionController.updateSchemaName()
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(service, "词库部署中，请稍后再切换方案", Toast.LENGTH_SHORT).show()
+                        }
                     }
-                    Toast.makeText(service, "词库部署中，请稍后再切换方案", Toast.LENGTH_SHORT).show()
                     return
                 }
                 // 引擎切换失败（常见：方案未部署/不在 schema_list，老版本升级残留）。
@@ -350,34 +381,47 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
                 val actual = service.rimeEngine.getCurrentSchema()
                 if (actual.isNotEmpty()) {
                     SettingsPreferences.setCurrentSchema(service, actual)
-                }
-                if (actual.isNotEmpty()) {
                     // 同 deployment-in-progress 分支：布局已切全键盘，引擎没换，
                     // 按引擎实际方案把布局重新对齐，避免方案/布局永久脱节。
-                    service.keyboardViewModel.dispatch(
-                        com.kingzcheung.xime.ui.keyboard.KeyboardDispatchAction.AsciiModeChanged(
-                            service.rimeEngine.isAsciiMode(), actual
+                    withContext(Dispatchers.Main) {
+                        service.keyboardViewModel.dispatch(
+                            com.kingzcheung.xime.ui.keyboard.KeyboardDispatchAction.AsciiModeChanged(
+                                service.rimeEngine.isAsciiMode(), actual
+                            )
                         )
-                    )
+                    }
+                    service.sessionController.updateSchemaName()
                 }
                 FileLogger.w(XimeInputMethodService.TAG, "switchSchema failed: target=$schemaId actual=$actual")
-                Toast.makeText(service, "方案未部署，请在方案管理中部署后再试", Toast.LENGTH_SHORT).show()
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(service, "方案未部署，请在方案管理中部署后再试", Toast.LENGTH_SHORT).show()
+                }
                 return
             }
             if (!service.rimeEngine.isAsciiMode()) {
                 service.rimeEngine.setOption("ascii_punct", false)
             }
             service.sessionController.updateSchemaName()
-            service.updateUI()
-            // 确保键盘布局与方案匹配（如 T9 九键不应被 switchMain 重置为全键盘）
-            service.keyboardViewModel.dispatch(
-                com.kingzcheung.xime.ui.keyboard.KeyboardDispatchAction.AsciiModeChanged(
-                    service.rimeEngine.isAsciiMode(), schemaId
+            // updateUI 直写 Compose 状态并可能同步输入框 composition，须在主线程执行。
+            withContext(Dispatchers.Main) {
+                service.updateUI()
+                // 确保键盘布局与方案匹配（如 T9 九键不应被 switchMain 重置为全键盘）
+                service.keyboardViewModel.dispatch(
+                    com.kingzcheung.xime.ui.keyboard.KeyboardDispatchAction.AsciiModeChanged(
+                        service.rimeEngine.isAsciiMode(), schemaId
+                    )
                 )
-            )
-            Toast.makeText(service, "已切换输入方案", Toast.LENGTH_SHORT).show()
+                Toast.makeText(service, "已切换输入方案", Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             FileLogger.e(XimeInputMethodService.TAG, "Failed to switch schema", e)
+            runCatching {
+                if (service.rimeEngine.getCurrentSchema().isNotEmpty()) {
+                    service.sessionController.updateSchemaName()
+                }
+            }
         }
     }
     
@@ -423,7 +467,9 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
                 // 否则旧 session 仍指向旧数据，表现为「部署成功但打不了字」。
                 service.rimeEngine.endSession()
                 if (service.rimeEngine.ensureSession(60_000L) && currentSchemaId.isNotEmpty()) {
+                    service.sessionController.invalidateSchemaNameRefresh()
                     service.rimeEngine.switchSchema(currentSchemaId)
+                    service.sessionController.updateSchemaName()
                 }
                 com.kingzcheung.xime.settings.SettingsPreferences.setDeploymentDone(service, true)
             }
