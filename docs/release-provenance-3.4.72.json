@@ -1,0 +1,149 @@
+{
+  "version_name": "3.4.72",
+  "version_code": 20261416,
+  "variant": "release",
+  "abi": "arm64-v8a",
+  "source_base_commit": "5c9e11d9ca69a7320bcb6913a1928f978c0ae87a",
+  "librime_commit": "64b3650da9f9d040210a89bdb2e08a210907bfb7",
+  "librime_dirty": false,
+  "recursive_submodule_status": [
+    " 309964f9f70128f4c6bb5c3677b87281a4be9433 app/src/main/assets/rime (remotes/origin/master)",
+    " 64b3650da9f9d040210a89bdb2e08a210907bfb7 app/src/main/jni/librime (remotes/origin/HEAD)",
+    " 7b134a5c82c0c0b5698bb6bf7a835b230c5638e4 app/src/main/jni/librime/deps/glog (v0.4.0-447-g7b134a5)",
+    " f8d7d77c06936315286eb55f8de22cd23c188571 app/src/main/jni/librime/deps/googletest (release-1.8.0-3335-gf8d7d77c)",
+    " 99b3c03b3284f5886f9ef9a4ef703d57373e61be app/src/main/jni/librime/deps/leveldb (1.23)",
+    "-bf585a2789e30585b4e3ce6baf11ef2750b54677 app/src/main/jni/librime/deps/leveldb/third_party/benchmark",
+    "-c27acebba3b3c7d94209e0467b0a801db4af73ed app/src/main/jni/librime/deps/leveldb/third_party/googletest",
+    " 3e87d53b78e15f2f43783d5e376561a8c9722051 app/src/main/jni/librime/deps/marisa-trie (v0.2.5-198-g3e87d53)",
+    " e9f3bb3fa1d058fe2fd4f096503222854bdc31ab app/src/main/jni/librime/deps/opencc (ver.1.3.1-246-ge9f3bb3f)",
+    " 79524ddd08a4ec981b7fea76afd08ee05f83755d app/src/main/jni/librime/deps/spdlog (v1.2.1-2548-g79524ddd)",
+    " 2f86d13775d119edbb69af52e5f566fd65c6953b app/src/main/jni/librime/deps/yaml-cpp (0.8.0-74-g2f86d13)",
+    " 6da5d6cedb853380ed1b5b9b6979cb1a9c028353 app/src/main/jni/librime-lua (lua-dev-build-17-228-g6da5d6c)",
+    " 481f7c7cc0d299c3560b4f4df09ac2b8081dae42 app/src/main/jni/librime-lua-deps (remotes/origin/thirdparty)",
+    " 57d18b9f58e5284bd891d559f6bdd16cf60341e9 app/src/main/jni/librime-octagram (heads/master)",
+    " 920bd41ebf6f9bf6855d14fbe80212e54e749791 app/src/main/jni/librime-predict (data-1.0-19-g920bd41)",
+    " 946606459314e55d029c85f9a8c46f8809467f0f app/src/main/jni/snappy (1.3.1-2-g9466064)",
+    "-b20cea674170b2ba45da0dfaf03953cdea473d0d app/src/main/jni/snappy/third_party/benchmark",
+    "-b796f7d44681514f58a683a3a71ff17c94edb0c1 app/src/main/jni/snappy/third_party/googletest"
+  ],
+  "source_inputs_sha256": {
+    "app/build.gradle.kts": "5cfe6afd94d0edac1f16c488f94215da86d989b41ddc5e869480c9610983a5b5",
+    "app/src/main/java/com/kingzcheung/xime/service/ImeSchemaController.kt": "30c19345ebdb8f81cc2bf02c28158459bb1b59da48e2fb1d442915fb602d57d6",
+    "app/src/test/java/com/kingzcheung/xime/service/SchemaSwitchPreferenceContractTest.kt": "9a0e981a73a72f79109bf469e83f234defbd04eb6107e8428737974fa8a1cbc2",
+    "tools/librime-host-test.sh": "e12e4c410b04a4e1e921dd53186050c6481080b722ee4a7176b7410f14079d1e",
+    "tools/.gitattributes": "1d6bbe8198bf19f67cbe2032b4faff6d7ac24761690d6c94ab136d57baada5c1",
+    "docs/release-provenance-3.4.71.md": "c5fbdd4cbf951917d0fc7a61be44a0b5c291fac3569661419990f88797025cb9"
+  },
+  "source_note": "Built from source_base_commit plus the listed version/schema/test/document changes; local progress and historical APK files are excluded from release source inputs.",
+  "apk": {
+    "name": "Xime-3.4.72-arm64-v8a.apk",
+    "bytes": 40762933,
+    "sha256": "8d8a765e753a49e1fe99db927bdc25eab43987c1938b6dd84e4b7a04d432dcc2",
+    "signer_certificate_sha256": [
+      "4bac28c4fea41b8740dc315af98f439c95bac333add1602a0aa6cf518f6ed329"
+    ],
+    "same_signer_as_3_4_71": true,
+    "debuggable": false
+  },
+  "native_libraries": [
+    {
+      "path": "lib/arm64-v8a/libandroidx.graphics.path.so",
+      "bytes": 10096,
+      "sha256": "41e9a793c43a0f4fddb19e33f346bace464f30f888ba7b9eaf96294ea115bfb6",
+      "elf_build_id": "a7846ae06d6bf6cf63fa7c5e056b5de493c71567"
+    },
+    {
+      "path": "lib/arm64-v8a/libasr_jni.so",
+      "bytes": 736624,
+      "sha256": "a8a151a9d619ec6bf5713bdac50f5bd51932d018ee6a91f0f6a88d938fcd7165",
+      "elf_build_id": "d545e522e012d56bac01a3387e58ae671e9c65ca"
+    },
+    {
+      "path": "lib/arm64-v8a/libhandwriting_jni.so",
+      "bytes": 39800,
+      "sha256": "8a35a364a8a6623d7daa1a70fb55057abb192a25220b9326991796fbff95c3f9",
+      "elf_build_id": "826b4e2889c1c54cec6ca9b043e3356f55ce1bce"
+    },
+    {
+      "path": "lib/arm64-v8a/libmlkit_google_ocr_pipeline.so",
+      "bytes": 11064544,
+      "sha256": "fa41d509a661e8aa8b3e3ac1a28541f8823f308414fcad733fe26d61feea2646",
+      "elf_build_id": "dda3fa6fd714a2427bcbb5fa672d4d14"
+    },
+    {
+      "path": "lib/arm64-v8a/libonnx_env.so",
+      "bytes": 349560,
+      "sha256": "2b17156780707233da5fae68dde295d3b8124bca1e609a9ecc4a949caa5bced9",
+      "elf_build_id": "2f0d372c3ad83ba5980229f56f786e13a96b9a47"
+    },
+    {
+      "path": "lib/arm64-v8a/libonnx_jni.so",
+      "bytes": 125912,
+      "sha256": "637e142e118e519bf0ebda8533132616891bac2c8a150c64e42dd7bc3859a6e4",
+      "elf_build_id": "7a78aa40dc20ef9aed1978f5f3d0fbeab4f7c211"
+    },
+    {
+      "path": "lib/arm64-v8a/libonnxruntime.so",
+      "bytes": 28637280,
+      "sha256": "324679b9a86f3160e36be940e794b507a627c0d34331585df62c7f6be75e8c0f",
+      "elf_build_id": "b178f5c22304a25ff481e608260312842627e868"
+    },
+    {
+      "path": "lib/arm64-v8a/libquickjs.so",
+      "bytes": 790688,
+      "sha256": "53c9987c219fa171415445d3f9b927a88c8c12646789a701351afd749c1c1da9",
+      "elf_build_id": "a6f86c683c6a387d3c73468819a442c6154ed16b"
+    },
+    {
+      "path": "lib/arm64-v8a/librime_jni.so",
+      "bytes": 6994904,
+      "sha256": "2df5f4b67658d6f0ace3385cd26bfc9f748f37734ef313ce00db5d8b5054cb43",
+      "elf_build_id": "7a703fdc563076540ba3bc7c1b2803fc7afb129c"
+    }
+  ],
+  "schema_test_suites": [
+    {
+      "suite": "SchemaSwitchPreferenceContractTest",
+      "tests": 4,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "MainThreadRimeLockContractTest",
+      "tests": 3,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "SchemaDeployToastTest",
+      "tests": 3,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "SchemaRefreshGenerationTest",
+      "tests": 6,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    }
+  ],
+  "toolchain": {
+    "jdk": "17.0.15",
+    "gradle": "9.8.1",
+    "agp": "9.4.1",
+    "kotlin": "2.4.21",
+    "ndk": "29.0.14206865",
+    "cmake": "4.0.2",
+    "native_variant": "RelWithDebInfo",
+    "android_build_tools_verification": "36.0.0"
+  },
+  "build_command": "gradlew.bat :app:testDebugUnitTest --tests *SchemaSwitchPreferenceContractTest --tests *MainThreadRimeLockContractTest --tests *SchemaDeployToastTest --tests *SchemaRefreshGenerationTest assembleRelease assembleDebug --quiet --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process",
+  "validation_limits": [
+    "No APK installation or Android device failure injection",
+    "Native unit results 251 passed plus one pre-existing disabled are from the preceding unchanged-source tmpfs run"
+  ]
+}

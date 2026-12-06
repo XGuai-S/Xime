@@ -344,7 +344,6 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
     /** [switchSchema] 的引擎段：在 key 串行队列（keyProcessingDispatcher）上执行。 */
     private suspend fun switchSchemaOnEngineThread(schemaId: String) {
         try {
-            SettingsPreferences.setCurrentSchema(service, schemaId)
             // 用户自定义候选词数：先写 custom.yaml 再切方案，Rime 会自动加载
             applyPageSizeSetting(schemaId)
             // 部署/编译进行中 switchSchema 返回 false（不阻塞等待），
@@ -374,8 +373,7 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
                     return
                 }
                 // 引擎切换失败（常见：方案未部署/不在 schema_list，老版本升级残留）。
-                // 必须回滚偏好到引擎实际方案：偏好留着目标值会让 UI 状态与引擎
-                // 永久脱节（键盘已显示九键但数字键无人处理，候选栏始终 IDLE）。
+                // 按引擎实际方案对齐偏好，避免历史残留偏好与引擎状态脱节。
                 // getCurrentSchema 无会话时返回空串——此时不动偏好，保留原值由
                 // IME 重启的恢复逻辑兜底，避免把空串写进偏好与 user.yaml
                 val actual = service.rimeEngine.getCurrentSchema()
@@ -398,6 +396,7 @@ internal class ImeSchemaController(private val service: XimeInputMethodService) 
                 }
                 return
             }
+            SettingsPreferences.setCurrentSchema(service, schemaId)
             if (!service.rimeEngine.isAsciiMode()) {
                 service.rimeEngine.setOption("ascii_punct", false)
             }

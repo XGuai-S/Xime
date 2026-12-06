@@ -4,7 +4,7 @@
 #
 # 用途：在 Linux（含 WSL）上用系统依赖构建「合并后的 librime + 全部 gtest」并运行，
 #       用于验证移植后的代码（含 T9 定制）逻辑正确性——不依赖 Android 设备。
-#       这是本次 librime 1.18.0 移植的 native 测试验证手段（195 项 / 192 通过）。
+#       覆盖当前 librime 核心、用户词典缓存、黑名单及 T9 回归；不排除测试。
 #
 # 用法：
 #   bash tools/librime-host-test.sh            # 完整：装依赖→构建→测试
@@ -19,8 +19,8 @@
 #  - RIME_PLUGINS=""：排除依赖 ONNX 的 Android 专有插件（correction/predict/octagram），
 #    它们与本逻辑测试无关；核心 T9 逻辑在 src/rime（dict/poet/script_translator）。
 #  - 提供 /usr/include/android/log.h 桩，供个别 fork 文件里 `#include <android/log.h>`。
-#  - 构建期临时移开 test/user_dictionary_test.cc（它是官方 9777cb2 缓存特性新增的测试，
-#    本移植有意未纳入该缓存特性），测完自动还原。
+#  - 所有 test/*.cc 均参与构建，不移动源码；默认运行全部测试。
+#  - --all 保留为兼容参数；JUnit XML 写入构建目录 test/native-results.xml。
 # ============================================================================
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -66,26 +66,11 @@ RIME_PLUGINS="" cmake -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_DATA=OFF -DBUILD_SAMPLE=OFF "$SRC" || exit 2
 
 echo "==> 构建 rime_test"
-# 临时移开与“未纳入的 9777cb2 缓存特性”不兼容的官方测试
-mv "$SRC/test/user_dictionary_test.cc" "$BUILD/udd_test.bak" 2>/dev/null || true
-RIME_PLUGINS="" cmake . >/dev/null 2>&1
-ninja -j"$(nproc)" rime_test || { echo "BUILD FAILED"; mv "$BUILD/udd_test.bak" "$SRC/test/user_dictionary_test.cc" 2>/dev/null; exit 3; }
-mv "$BUILD/udd_test.bak" "$SRC/test/user_dictionary_test.cc" 2>/dev/null || true
+ninja -j"$(nproc)" rime_test || { echo "BUILD FAILED"; exit 3; }
 
-echo "==> 运行 rime_test"
-cd "$BUILD/test"
-# 默认过滤掉 3 个“非 fork 回归”的测试，使 fork/移植相关测试全绿时返回 0（便于 CI）：
-#  - RimeUserDbTest.*            : 依赖 leveldb 的损坏修复/文件锁语义（宿主环境差异）
-#  - RimeDictionaryTest.ScriptLookupWithExclude : 官方新增测试，断言官方 dict 的 blacklist
-#    语义；本移植保留 fork dict 以护 T9，属预期分歧。
-# 用 --all 运行全部（会因上述 3 项返回非 0）。
-RUN_ALL=0
-for a in "$@"; do [ "$a" = "--all" ] && RUN_ALL=1; done
-if [ "$RUN_ALL" -eq 1 ]; then
-  ./rime_test
-else
-  ./rime_test --gtest_filter='-RimeUserDbTest.*:RimeDictionaryTest.ScriptLookupWithExclude'
-fi
+echo "==> 运行全部 rime_test"
+cd "$BUILD/test" || exit 2
+./rime_test --gtest_filter='*' --gtest_output=xml:native-results.xml
 rc=$?
 echo "==> rime_test exit=$rc"
 exit $rc
